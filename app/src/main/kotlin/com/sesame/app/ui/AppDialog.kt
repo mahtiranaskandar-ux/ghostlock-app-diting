@@ -1,6 +1,7 @@
 package com.sesame.app.ui
 
 import com.sesame.app.R
+import com.sesame.app.domain.model.LockState
 import com.sesame.app.domain.model.ProfileLayers
 
 /**
@@ -44,11 +45,11 @@ sealed interface AppDialog {
 
     /**
      * The route matrix: the backend banners (GhostLock, with its syscall /
-     * carrier / DirtyFrag choices, and the timer). The content reads the live
-     * support state and applies each choice as it is tapped; this type is only
-     * the overlay marker.
+     * carrier / lock / DirtyFrag choices, and the timer). [lock] is parsed from
+     * the current document when the sheet opens — capability is not app state —
+     * and the sheet's edits are a draft until 保存.
      */
-    data object RouteMatrix : AppDialog {
+    data class RouteMatrix(val lock: LockState?) : AppDialog {
         override val titleRes: Int = R.string.route_choice_title
     }
 
@@ -60,6 +61,23 @@ sealed interface AppDialog {
     ) : AppDialog
 
     data class NotificationPermission(
+        override val titleRes: Int,
+        val messageRes: Int,
+    ) : AppDialog
+
+    /**
+     * The OEM app-list permission rationale (TAF 108-2022). [message] carries
+     * the refusal's reason lines when the dialog answers a blocked run;
+     * otherwise [messageRes] is the startup rationale.
+     */
+    data class AppListPermission(
+        override val titleRes: Int,
+        val messageRes: Int = 0,
+        val message: String = "",
+    ) : AppDialog
+
+    /** A permanent app-list denial: the system settings page is the only path. */
+    data class AppListSettings(
         override val titleRes: Int,
         val messageRes: Int,
     ) : AppDialog

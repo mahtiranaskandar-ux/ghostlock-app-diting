@@ -35,7 +35,6 @@ interface RunSettingsActions {
 interface AdvancedActions {
     fun close()
     fun openRunSettings()
-    fun forceAttackChanged(enabled: Boolean)
     fun openManagerPicker()
     fun openParameters()
     fun openMeasurements()
@@ -93,6 +92,7 @@ interface OverlayActions {
         syscall: String?,
         carrier: String?,
         dirtyFragOn: Boolean?,
+        lockSource: String?,
     )
     fun onStrideOptionSelected(value: Int)
     fun onStrideUse()

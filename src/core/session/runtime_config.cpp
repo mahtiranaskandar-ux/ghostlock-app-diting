@@ -116,17 +116,17 @@ static void runtime_config_init_paths(config::RuntimeConfig *config) {
         config->vrko_selinux_block = ghostlock::config::parse_vr_ko_mode(selinux_block);
     }
 
-    const char *handoff = getenv("GHOSTLOCK_HANDOFF");
-    if (handoff && handoff[0]) {
-        config->handoff = handoff;
-    }
-    const char *magisk_bin = getenv("GHOSTLOCK_MAGISK_BIN");
-    if (magisk_bin && magisk_bin[0]) {
-        config->magisk_bin = magisk_bin;
+    const char *targets = getenv("GHOSTLOCK_HANDOFF_TARGETS");
+    if (targets && targets[0]) {
+        config->handoff_targets = ghostlock::config::split_handoff_targets(targets);
     }
     const char *module_path = getenv("GHOSTLOCK_MODULE");
     if (module_path) {
         config->module_path = module_path;
+    }
+    const char *module_ko = getenv("GHOSTLOCK_MODULE_KO");
+    if (module_ko) {
+        config->module_ko = module_ko;
     }
 }
 
@@ -143,9 +143,9 @@ int32_t ghostlock::config::RuntimeConfig::init() {
     anchor_trusted = false;
     vrko_tag_clear = VrKoMode::Auto;
     vrko_selinux_block = VrKoMode::Auto;
-    handoff = "kernelsu";
-    magisk_bin = "/data/local/tmp/magiskbin";
+    handoff_targets.clear();
     module_path.clear();
+    module_ko.clear();
 
     runtime_config_init_cpus(this);
     runtime_config_init_paths(this);
@@ -161,6 +161,6 @@ void ghostlock::config::RuntimeConfig::log() const {
     pr_info("vr.ko choices: tag_clear=%s selinux_block=%s\n",
             vr_ko_mode_name(vrko_tag_clear),
             vr_ko_mode_name(vrko_selinux_block));
-    pr_info("handoff=%s magisk_bin=%s module=%s\n", handoff.c_str(),
-            magisk_bin.c_str(), module_path.c_str());
+    pr_info("handoff_targets=%zu module=%s module_ko=%s\n", handoff_targets.size(),
+            module_path.c_str(), module_ko.c_str());
 }

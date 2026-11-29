@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ghostlock::config {
     /* User-authoritative tri-state for a vr.ko behaviour. Auto consults the
@@ -16,6 +17,21 @@ namespace ghostlock::config {
         On = 1,
         Off = 2,
     };
+
+    /* One wire entry per line, empty lines dropped; a trailing newline is
+     * legal. Pure, so the split has a host fixed-vector test. */
+    inline std::vector<std::string> split_handoff_targets(std::string_view value) {
+        std::vector<std::string> entries;
+        while (!value.empty()) {
+            const size_t newline = value.find('\n');
+            const std::string_view line =
+                    newline == std::string_view::npos ? value : value.substr(0, newline);
+            if (!line.empty()) entries.emplace_back(line);
+            if (newline == std::string_view::npos) break;
+            value.remove_prefix(newline + 1);
+        }
+        return entries;
+    }
 
     constexpr const char *vr_ko_mode_name(VrKoMode mode) noexcept {
         switch (mode) {
@@ -70,18 +86,23 @@ namespace ghostlock::config {
          * write. Auto recommends it only for 5.10.198 + the node. */
         VrKoMode vrko_selinux_block = VrKoMode::Auto;
 
-        /* GHOSTLOCK_HANDOFF: the root manager the root script installs after
-         * the exploit. "kernelsu" (default) late-loads ksud; "magisk" runs the
-         * userspace late install — the bundled module pipeline, or a bench
-         * switch on the existing W1 pipelines. */
-        std::string handoff = "kernelsu";
-        /* GHOSTLOCK_MAGISK_BIN: the directory holding the staged Magisk
-         * binaries (magisk, magisk32, magiskpolicy, busybox, ...). */
-        std::string magisk_bin = "/data/local/tmp/magiskbin";
+        /* GHOSTLOCK_HANDOFF_TARGETS: the resolver's feasible managers in
+         * attempt order, one `kind|package|source|kmi` wire entry per line
+         * (HandoffWire). The app stages every source for this process before
+         * the native starts, and the root script's shared core attempts the
+         * list in this order. Empty fails closed with a named reason: the app
+         * refuses the run before this point, so an empty list is a bug, not a
+         * case to guess at. */
+        std::vector<std::string> handoff_targets;
         /* GHOSTLOCK_MODULE: the staged per-kernel module for the module
          * pipeline; empty on the W1 pipelines (W1 already made the device
          * permissive). */
         std::string module_path;
+        /* GHOSTLOCK_MODULE_KO: the staged switch module's file, read (never
+         * loaded) to learn the kernel module name for the end-of-run unload.
+         * Not the MODULE_PATH insmod bench; empty on the W1 pipelines, where
+         * there is no switch module to unload. */
+        std::string module_ko;
 
         RuntimeConfig() noexcept = default;
 

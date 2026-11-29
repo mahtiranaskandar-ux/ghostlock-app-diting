@@ -64,20 +64,6 @@ namespace ghostlock::session {
         return loaded;
     }
 
-    bool ksu_root_owned() noexcept {
-        /* KernelSU grants root through `su`; once the module is loaded and this
-         * process is authorized, `su -c 'id -u'` prints 0. This works from the
-         * unprivileged app context too, where /proc/modules may be unreadable. */
-        FILE *pipe = popen("su -c 'id -u' 2>/dev/null", "r");
-        if (pipe == nullptr) return false;
-        char buf[16] = {};
-        const char *line = fgets(buf, sizeof(buf), pipe);
-        pclose(pipe);
-        if (line == nullptr) return false;
-        while (*line == ' ' || *line == '\t') ++line;
-        return *line == '0';
-    }
-
     bool scan_ksu_log(std::string_view path, bool &loaded, bool &failed) noexcept {
         std::array < char, kKsuLogPathMax > resolved{};
         snprintf(resolved.data(), resolved.size(), "%.*s", static_cast<int32_t>(path.size()),
@@ -92,6 +78,17 @@ namespace ghostlock::session {
             }
         });
         return opened ? (loaded || failed) : false;
+    }
+
+    bool scan_handoff_log(std::string_view path, bool &ok, bool &failed) noexcept {
+        std::array < char, kKsuLogPathMax > resolved{};
+        snprintf(resolved.data(), resolved.size(), "%.*s", static_cast<int32_t>(path.size()),
+                 path.data());
+        const bool opened = for_each_line(resolved.data(), [&](std::string_view line) {
+            if (line.contains("HANDOFF-SUMMARY handoff=ok")) ok = true;
+            if (line.contains("HANDOFF-SUMMARY handoff=manager-not-ready")) failed = true;
+        });
+        return opened ? (ok || failed) : false;
     }
 
     HandoffProbeResult handoff_probe_run(const HandoffPollPolicy &policy,
@@ -110,15 +107,18 @@ namespace ghostlock::session {
      * markers can never satisfy this poll. */
         for (uint32_t i = 0;
              i < policy.log_poll_attempts &&
-             !(result.ksu_log_loaded || result.ksu_log_failed); i++) {
+             !(result.ksu_log_loaded || result.ksu_log_failed || result.handoff_ok ||
+               result.handoff_failed); i++) {
             scan_ksu_log(ksu_log_path, result.ksu_log_loaded, result.ksu_log_failed);
-            if (!(result.ksu_log_loaded || result.ksu_log_failed)) {
+            scan_handoff_log(ksu_log_path, result.handoff_ok, result.handoff_failed);
+            if (!(result.ksu_log_loaded || result.ksu_log_failed || result.handoff_ok ||
+                  result.handoff_failed)) {
                 usleep(policy.log_poll_interval_ms * 1000U);
             }
         }
 
         for (uint32_t i = 0;
-             result.ksu_log_loaded && !result.enforce_ok &&
+             (result.ksu_log_loaded || result.handoff_ok) && !result.enforce_ok &&
              i < policy.enforce_poll_attempts; i++) {
             result.enforce_ok = read_enforce_enforcing();
             if (!result.enforce_ok) {

@@ -10,7 +10,11 @@ import androidx.annotation.Keep
 import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CrashEvidenceStore
 import com.sesame.app.data.DropboxKmsg
-import com.sesame.app.data.ManagerScanner
+import com.sesame.app.data.HandoffWire
+import com.sesame.app.data.KsudPayload
+import com.sesame.app.data.MagiskStage
+import com.sesame.app.domain.model.HandoffTarget
+import com.sesame.app.domain.model.RootManager
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
@@ -43,11 +47,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
 
     override fun runExploit(
         safeMode: Boolean,
-        forceAttack: Boolean,
         anchorTrusted: Boolean,
         profileBlob: ByteArray,
         debugDir: String?,
-        managerPackage: String?,
+        targets: Array<String>,
         callback: IGhostlockCallback,
         statusCallback: IGhostlockStatusCallback,
     ) {
@@ -74,18 +77,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                 val workDir = File("/data/local/tmp/ghostlock-app").apply {
                     require(isDirectory || mkdirs()) { "cannot create $absolutePath" }
                 }
-                val candidates = ManagerScanner.scan(context)
-                val suitable = candidates.count { it.suitable }
-                val chosen = ManagerScanner.resolve(candidates, managerPackage)
-                    ?: error("no suitable ksud found; refusing to start the exploit")
-                val ksud = File(workDir, "ksud")
-                ksud.delete()
-                File(chosen.path).inputStream().use { input ->
-                    ksud.outputStream().use { input.copyTo(it) }
-                }
-                runCatching { Os.chmod(ksud.absolutePath, 448) }
-                callback.onLog("<s> ksud scan: ${candidates.size} candidate(s), $suitable suitable")
-                callback.onLog("<s> ksud selected: ${chosen.packageName} ${chosen.path} [${chosen.verdict}]")
+                /* The app resolved the handoff before dispatch; this process
+                 * only stages the list it was given, from each manager's own
+                 * origin path (it cannot read the app's sandbox). */
+                val plan = HandoffWire.decodeAll(targets.toList())
+                val staged = stageHandoffTargets(plan, workDir, callback)
+                require(staged.isNotEmpty()) { "no handoff target could be staged" }
                 callback.onLog("<s> Shizuku ready: uid=${Process.myUid()} Seccomp=0")
                 callback.onLog("<s> kernel: $release")
                 val nativeLog = File(workDir, ".ghostlock_native.log")
@@ -101,9 +98,6 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                     "--ghostlock-app-call",
                     "--enable-status-record",
                 )
-                if (forceAttack) {
-                    argv += "--force-attack"
-                }
                 if (!debugDir.isNullOrEmpty()) {
                     argv += listOf("--dump-kernel-log", debugDir)
                 }
@@ -117,6 +111,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         environment()["TMPDIR"] = workDir.absolutePath
                         environment()["HOME"] = workDir.absolutePath
                         environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
+                        environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(staged)
                         /* Computed by the app (this service cannot read the
                          * package's install time); see InstallClock. */
                         if (anchorTrusted) {
@@ -168,6 +163,76 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     }
 
     /**
+     * Stages every target, in the app's attempt order, into this process's
+     * work dir: a ksud copy per KSU entry and the Magisk libs for a Magisk
+     * entry. A target that cannot be staged is dropped (and logged); the
+     * returned list — each entry's source rewritten to this uid's copy — is
+     * what the native's script attempts.
+     */
+    private fun stageHandoffTargets(
+        plan: List<HandoffTarget>,
+        workDir: File,
+        callback: IGhostlockCallback,
+    ): List<HandoffTarget> {
+        if (plan.isEmpty()) {
+            callback.onLog("<s> error: the handoff plan is empty")
+            return emptyList()
+        }
+        val staged = ArrayList<HandoffTarget>(plan.size)
+        for ((index, target) in plan.withIndex()) {
+            when (val manager = target.manager) {
+                is RootManager.Ksu -> {
+                    val spec = manager.ksudPath
+                    val dest = File(workDir, "ksu-$index")
+                    if (!KsudPayload.readable(spec)) {
+                        callback.onLog(
+                            "<s> handoff: dropped ${manager.packageName} " +
+                                "(payload missing: $spec)",
+                        )
+                        continue
+                    }
+                    val ok = runCatching {
+                        check(KsudPayload.copyTo(spec, dest)) { "copy failed" }
+                        Os.chmod(dest.absolutePath, 448)
+                    }.isSuccess
+                    if (!ok) {
+                        callback.onLog(
+                            "<s> handoff: dropped ${manager.packageName} (staging failed)",
+                        )
+                        continue
+                    }
+                    callback.onLog(
+                        "<s> ksud selected: ${manager.packageName} $spec " +
+                            "kmi=${target.kmi ?: "none"}",
+                    )
+                    staged += HandoffTarget(manager, dest.absolutePath, target.kmi)
+                }
+
+                is RootManager.Magisk -> {
+                    val dest = File(workDir, "magiskbin")
+                    val result = MagiskStage.stage(context, dest, manager.packageName)
+                    if (result == null) {
+                        callback.onLog(
+                            "<s> handoff: dropped ${manager.packageName} " +
+                                "(cannot stage the manager binaries)",
+                        )
+                        continue
+                    }
+                    callback.onLog("<s> magisk selected: ${result.packageName}")
+                    staged += HandoffTarget(manager, result.dir.absolutePath, null)
+                }
+            }
+        }
+        if (staged.size > 1) {
+            callback.onLog(
+                "<s> handoff: ${staged.size} target(s); using " +
+                    "${staged.first().manager.kind.wire}:${staged.first().manager.packageName}",
+            )
+        }
+        return staged
+    }
+
+    /**
      * The timer route (CVE-2026-98260). The tool is a standalone static
      * executable shipped as `libtimer.so`; it is copied out, given the
      * canonical profile document, and run as the shell. The endgame is
@@ -178,7 +243,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     override fun runTimer(
         profileJson: String,
         mode: String,
-        managerPackage: String?,
+        targets: Array<String>,
         callback: IGhostlockCallback,
     ) {
         if (!running.compareAndSet(false, true)) {
@@ -187,7 +252,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             return
         }
         Thread({
-            val outcome = runCatching { runTimerBlocking(profileJson, mode, managerPackage, callback) }
+            val outcome = runCatching { runTimerBlocking(profileJson, mode, targets, callback) }
                 .getOrElse { error ->
                     runCatching { callback.onLog("<s> error: ${error.message}") }
                     1
@@ -200,7 +265,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     private fun runTimerBlocking(
         profileJson: String,
         mode: String,
-        managerPackage: String?,
+        targets: Array<String>,
         callback: IGhostlockCallback,
     ): Int {
         require(Process.myUid() == Process.SHELL_UID) {
@@ -232,25 +297,27 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         )
         /* probe reads and validates the document; it never reaches the root
          * handoff, so a missing manager must not block the delivery gate. */
+        var handoffTargetsFile: File? = null
         if (mode != "probe") {
-            val candidates = ManagerScanner.scan(context)
-            val suitable = candidates.count { it.suitable }
-            val chosen = ManagerScanner.resolve(candidates, managerPackage)
-                ?: error("no suitable ksud found; refusing to start the timer route")
-            val bytes = File(chosen.path).readBytes()
-            /* The tool's own handoff script probes /data/local/tmp/ksud when
-             * the installed manager's libksud.so has no late-load (e.g.
-             * com.sukisu.ultra); stage the app's choice there and in the work
-             * directory. */
-            for (target in listOf(File(workDir, "ksud"), File("/data/local/tmp/ksud"))) {
-                target.writeBytes(bytes)
-                runCatching { Os.chmod(target.absolutePath, 448) }
-            }
-            callback.onLog("<s> ksud scan: ${candidates.size} candidate(s), $suitable suitable")
-            callback.onLog("<s> ksud selected: ${chosen.packageName} ${chosen.path} [${chosen.verdict}]")
+            /* The app resolved the handoff; this process stages the ordered
+             * targets and hands the tool the staged list. The tool writes it
+             * into the sidecar its shared core reads (its child has a fixed
+             * envp, so the list cannot ride the environment). */
+            val plan = HandoffWire.decodeAll(targets.toList())
+            val staged = stageHandoffTargets(plan, workDir, callback)
+            require(staged.isNotEmpty()) { "no handoff target could be staged" }
+            val targetsFile = File(workDir, "timer-targets.txt")
+            targetsFile.writeText(HandoffWire.encodeTargets(staged))
+            runCatching { Os.chmod(targetsFile.absolutePath, 420) } // 0644
+            handoffTargetsFile = targetsFile
         }
         val logFile = File(workDir, "timer-${System.currentTimeMillis()}.log")
-        val argv = listOf(timer.absolutePath, "--profile", profileFile.absolutePath, mode)
+        val argv = mutableListOf(timer.absolutePath, "--profile", profileFile.absolutePath)
+        handoffTargetsFile?.let {
+            argv += "--handoff-targets"
+            argv += it.absolutePath
+        }
+        argv += mode
         callback.onLog("<b> starting timer: ${argv.joinToString(" ")}")
         val process = ProcessBuilder(argv)
             .directory(workDir)

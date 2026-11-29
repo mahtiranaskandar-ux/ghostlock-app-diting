@@ -14,8 +14,12 @@ import androidx.core.content.edit
 import androidx.core.net.toUri
 import com.sesame.app.BuildConfig
 import com.sesame.app.BuildInfo
+import com.sesame.app.domain.model.AppListPermissionState
 import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.DebugSettings
+import com.sesame.app.domain.model.HandoffKind
+import com.sesame.app.domain.model.HandoffResolution
+import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
 import com.sesame.app.domain.model.physSourceFromLines
@@ -35,6 +39,7 @@ import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.ProfileDiffRow
 import com.sesame.app.domain.model.RunLogEntry
+import com.sesame.app.domain.model.RootManager
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.RunLogState
 import com.sesame.app.domain.model.ShizukuStatus
@@ -71,9 +76,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         const val EditSessionPreferences = "ghostlock_edit_session"
         const val ExtractBinaryName = "libextract.so"
         const val NativeBinaryName = "libghostlock.so"
-        /* The timer route's generation-side analyzer (the vendored timer-extract). */
-        const val TimerExtractBinaryName = "libtimerextract.so"
-        const val TimerExtractTimeoutSeconds = 180L
 
         /* Measured database and the root phase's /proc/slabinfo capture. */
         const val MeasuredDbFileName = "measured_profiles.conf"
@@ -85,9 +87,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
          * short enough that a denied/ignored dialog still falls through. */
         const val CRASH_SHIZUKU_TIMEOUT_MS = 20_000L
         val AnsiEscape = Regex("\u001B\\[[0-9;]*m")
-        /** The generated document's release line, for the timer analyzer's template rule. */
-        val ReleasePattern = Regex("(?m)^release\\s*=\\s*\"([^\"]+)\"")
-        const val PrefForceAttackTest = "force_attack_test"
         /** Tri-state vr.ko choices, stored as auto/on/off. */
         const val PrefVrKoTagClear = "vr_ko_tag_clear"
         const val PrefVrKoSelinuxBlock = "vrko_selinux_block"
@@ -121,9 +120,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
          * /data/local/tmp/ghostlock-app, outside the app sandbox. */
         const val AnchorStateFileName = ".ghostlock_anchor"
 
-        /* A pre-flight manager choice is reused only this soon, and only while
-         * the chosen binary still exists. */
-        const val PreflightManagerMaxAgeMs = 15_000L
+        const val LogTag = "GhostlockRepository"
     }
 
     private val appContext = context.applicationContext
@@ -139,7 +136,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         preferences,
     )
     private var safeModeEnabled = false
-    private var forceAttackTest = false
     private var vrKoTagClear = VrKoMode.AUTO
     private var vrKoSelinuxBlock = VrKoMode.AUTO
     private var shizukuEnabled = false
@@ -147,7 +143,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     init {
         restoreShizukuPreference()
-        restoreForceAttackTest()
         restoreVrKoTagClear()
         restoreVrKoSelinuxBlock()
     }
@@ -163,7 +158,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             kernelRelease = release,
             socName = socName,
             safeModeEnabled = safeModeEnabled,
-            forceAttackTest = forceAttackTest,
             vrKoTagClear = vrKoTagClear,
             vrKoSelinuxBlock = vrKoSelinuxBlock,
             shizukuEnabled = shizukuActive,
@@ -174,11 +168,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     override fun setSafeModeEnabled(enabled: Boolean) {
         safeModeEnabled = enabled
-    }
-
-    override fun setForceAttackTest(enabled: Boolean) {
-        forceAttackTest = enabled
-        preferences.edit { putBoolean(PrefForceAttackTest, enabled) }
     }
 
     override fun setVrKoTagClear(mode: VrKoMode) {
@@ -200,18 +189,29 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         if (enabled) shizukuRunner.requestPermission()
     }
 
+    /**
+     * The picker's rows: the same resolution the run enforces — both families,
+     * each with its feasibility and evidence. No anchor check (the picker does
+     * not start a run); the KMI rule is the run's own static one.
+     */
     override suspend fun managerCandidates(): List<RootManagerCandidate> = withContext(Dispatchers.IO) {
-        ManagerScanner.scan(appContext).map {
-            RootManagerCandidate(
-                packageName = it.packageName,
-                label = it.label,
-                path = it.path,
-                builtin = it.builtin,
-                suitable = it.suitable,
-                verdict = it.verdict,
-            )
-        }
+        val ksu = runCatching { ManagerScanner.scan(appContext).candidates }
+            .getOrDefault(emptyList())
+        val magisk = runCatching { MagiskStage.detect(appContext) }.getOrDefault(emptyList())
+        val release = System.getProperty("os.version", "").orEmpty()
+        HandoffResolver.choices(
+            HandoffResolver.resolve(
+                release,
+                ksu,
+                ManagerScanner.currentKmi(release),
+                magisk,
+                selectedManagerPackage(),
+            ),
+        )
     }
+
+    override fun appListPermission(): AppListPermissionState =
+        ManagerScanner.appListPermission(appContext)
 
     override fun selectedManagerPackage(): String? =
         preferences.getString(PrefManagerPackage, null)?.takeIf { it.isNotBlank() }
@@ -370,7 +370,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             val facts = shizukuRunner.collectCrash(dir)
             if (!facts.isNullOrEmpty() && !facts["capture_boot_id"].isNullOrEmpty()) return facts
         }
-        return RootCrashCollector.collect(appContext, dir)
+        /* No app-uid `su` fallback: on a guarded unit that exec is a report
+         * event, and the collector was the product's last one. */
+        return null
     }
 
     override suspend fun importBugreport(uri: String): ImportedEvidence? =
@@ -501,6 +503,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                         "--format",
                         "conf",
                         "--anchor",
+                        /* One extractor: a CVE-refused image still yields a
+                         * document (ghostlock = null) carrying whatever engine
+                         * is open — the 98260 timer block, in the same pass. */
                         "--out",
                         parsedFile.absolutePath,
                         "--work-dir",
@@ -517,9 +522,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }
             }
             val captured = mutableListOf<String>()
-            /* The optional timer block derived for this image (see
-             * docs/analysis/timer-block-generation-plan.md). */
-            var timerBlock: String? = null
             /* One generation log per extractor pass: the stderr decision lines,
              * the verdict JSON and a meta summary land in the app's crash-safe
              * run store and are exportable from the log screen. Exit 7 is a
@@ -541,21 +543,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     timeoutSeconds = 1800,
                 )
                 tee("<k> extract exit code=$exit")
-                /* The timer block is an optional overlay from a separate
-                 * analyzer on the same image; its absence or failure leaves a
-                 * native-only profile and never fails generation. */
-                if (exit == 0 && parsedFile.isFile) {
-                    val release = ReleasePattern.find(parsedFile.readText())
-                        ?.groupValues?.get(1)
-                    if (release != null) {
-                        timerBlock = deriveTimerBlock(
-                            effectiveInput,
-                            release,
-                            tee,
-                            writeSidecar,
-                        )
-                    }
-                }
                 val reportText = feasibleFile.takeIf { it.isFile }?.readText()
                 val report = reportText?.let(FeasibleReport::parse)
                 if (reportText != null) {
@@ -579,14 +566,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 exit
             }
             val report = feasibleFile.takeIf { it.isFile }?.readText()?.let(FeasibleReport::parse)
-            /* The options document is the app's picker source and the cut's
-             * base: merge the timer fragment into it too, so a cut carries the
-             * timer block. */
+            /* The options envelope is the app's picker source and the cut's
+             * base; the one extractor already wrote the timer block and its
+             * evidence into it. */
             val optionsText = optionsFile.takeIf { it.isFile }?.readText()
-            val options = optionsText?.let { text ->
-                val merged = timerBlock?.let { mergeTimerFragment(text, it) } ?: text
-                OptionSuperset.parse(merged)
-            }
+            val options = optionsText?.let { text -> OptionSuperset.parse(text) }
             if (code == 7) {
                 val routes = report?.routes.orEmpty()
                 if (routes.none { it.verdict == FeasibleReport.VerdictFeasible }) {
@@ -596,9 +580,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             }
             if (code != 0 || !parsedFile.isFile) return ParseResult.Failed(code)
             val document = parsedFile.readText()
-            val generated = timerBlock?.let { block ->
-                mergeTimerFragment(document, block) ?: document
-            } ?: document
             val fresh = parseEntries(document) ?: return ParseResult.Failed(code, "invalid extractor output")
             /* The document is returned, never stored: the app keeps no profile
              * documents (measured-db-plan §1). The caller probes it in memory,
@@ -615,7 +596,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             val resolved = filtered.map { resolvedForDevice(it, deviceCandidates) }
             val missing = missingSidecarFields(resolved)
             val name = parsedDocumentName(releases)
-            val anchor = parseEntries(generated)
+            val anchor = parseEntries(document)
                 ?.firstNotNullOfOrNull { it.asValueMap() }
                 ?.let { ProfileResolver.anchorOf(it) }
             ParseResult.Parsed(
@@ -628,8 +609,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 physSource = physSourceFromLines(captured),
                 physLoadPresent = resolved.any { ProfileResolver.physOf(it).first != null },
                 physOffsetPresent = resolved.any { ProfileResolver.physOf(it).second != null },
-                timerDerived = timerBlock != null,
-                documentText = generated,
+                /* The one extractor states the timer block in the document it
+                 * wrote; its presence is the derived fact. */
+                timerDerived = filtered.any { it["timer"] != null },
+                documentText = document,
                 options = options,
             )
         } catch (error: CancellationException) {
@@ -643,77 +626,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             tempBootFile?.delete()
             tempXblFile?.delete()
         }
-    }
-
-    /**
-     * Derives the image's `timer` block (the timer route's per-image
-     * constants) with the vendored timer analyzer. The block is optional
-     * metadata: any failure logs and returns null, leaving a native-only
-     * profile. It is validated here with the same parser the timer route's
-     * loader uses, so a malformed block can never reach the document.
-     */
-    private suspend fun deriveTimerBlock(
-        input: String,
-        release: String,
-        onLog: (String) -> Unit,
-        writeSidecar: (String, ByteArray) -> Boolean,
-    ): String? {
-        val binary = File(appContext.applicationInfo.nativeLibraryDir, TimerExtractBinaryName)
-        if (!binary.isFile) {
-            onLog("timer: no analyzer binary; the profile stays native-only")
-            return null
-        }
-        val out = File(filesDir, "timer-block.tmp")
-        out.delete()
-        val args = buildList {
-            add(input)
-            add("--emit-timer-conf")
-            add(out.absolutePath)
-            add("--endgame")
-            add("real,fake")
-            timerLayoutTemplate(release)?.let { template ->
-                add("--layout-template")
-                add(template)
-            }
-        }
-        onLog("timer: deriving the block from the image")
-        val exit = runCatching {
-            runProcess(
-                ProcessBuilder(listOf(binary.absolutePath) + args)
-                    .directory(filesDir)
-                    .redirectErrorStream(true)
-                    .apply {
-                        environment()["TMPDIR"] = filesDir.absolutePath
-                        environment()["HOME"] = filesDir.absolutePath
-                    },
-                onLog = onLog,
-                timeoutSeconds = TimerExtractTimeoutSeconds,
-            )
-        }.getOrElse { error ->
-            onLog("timer: analyzer error (${error.message}); the profile stays native-only")
-            out.delete()
-            return null
-        }
-        val text = out.takeIf { it.isFile }?.readText()?.trim()
-        out.delete()
-        if (exit != 0 || text.isNullOrEmpty()) {
-            onLog("timer: analyzer exited $exit; the profile stays native-only")
-            return null
-        }
-        val value = runCatching {
-            HoconSupport.parseValue(text).asValueMap()?.get(Timer98260.BLOCK_KEY)
-        }.getOrNull()
-        val (config, errors) = Timer98260.parse(value)
-        if (config == null || errors.isNotEmpty()) {
-            onLog(
-                "timer: derived block rejected " +
-                    "(${errors.firstOrNull()?.fieldPath ?: "unparsable"}); native-only profile",
-            )
-            return null
-        }
-        writeSidecar("timer-block.conf", text.toByteArray(StandardCharsets.UTF_8))
-        onLog("timer: block derived (endgames=${config.endgameLabel})")
-        return text
     }
 
     override suspend fun probeStride(
@@ -913,10 +825,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     /* --- run-start pre-flight (class 1 of the 2026-11-07 exit audit) ------ */
 
-    /** Candidate the pre-flight selected; consumed once by [stageKsud]. */
-    @Volatile
-    private var preflightManager: Pair<Long, ManagerScanner.Candidate>? = null
-
+    /**
+     * The one precondition every route calls: the anchor judgement (direct
+     * path only) and the handoff resolution — both manager families detected,
+     * judged by the route-free rule set, the plan returned to the caller.
+     * Fail-closed: a detector that throws blocks exactly like one that found
+     * nothing, because no later stage re-scans to tell the difference.
+     */
     override suspend fun preflight(useShizuku: Boolean): PreflightResult =
         withContext(Dispatchers.IO) {
             /* The anchor state file lives under GHOSTLOCK_HOME: for the Shizuku
@@ -927,18 +842,70 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             if (!useShizuku) {
                 anchorFailure()?.let { return@withContext PreflightResult.Blocked(it) }
             }
-            /* A scan that throws is not proof of "no manager": fail open and
-             * let stageKsud report it (the class-2 pattern covers that). */
-            val candidates = runCatching { ManagerScanner.scan(appContext) }.getOrNull()
-            if (candidates != null) {
-                val chosen = ManagerScanner.resolve(candidates, selectedManagerPackage())
-                    ?: return@withContext PreflightResult.Blocked(
-                        PreflightFailure.NO_ROOT_MANAGER,
-                    )
-                preflightManager = SystemClock.elapsedRealtime() to chosen
+            val scan = try {
+                ManagerScanner.scan(appContext)
+            } catch (error: Throwable) {
+                Log.w(LogTag, "handoff: KSU detector failed", error)
+                return@withContext PreflightResult.Blocked(PreflightFailure.NO_ROOT_MANAGER)
             }
-            PreflightResult.Passed
+            val ksu = scan.candidates
+            val audit = scan.visibility
+            val magisk = try {
+                MagiskStage.detect(appContext)
+            } catch (error: Throwable) {
+                Log.w(LogTag, "handoff: Magisk detector failed", error)
+                return@withContext PreflightResult.Blocked(PreflightFailure.NO_ROOT_MANAGER)
+            }
+            /* The device's KMI, derived with KSU's own parser (uname, then the
+             * vendor module's vermagic) — no exec. The candidates' KMI asset
+             * lists come from the same scan that found them. */
+            val release = System.getProperty("os.version", "").orEmpty()
+            val currentKmi = ManagerScanner.currentKmi(release)
+            Log.i(
+                LogTag,
+                "handoff: kmi=${currentKmi.value} source=${currentKmi.source}" +
+                    (currentKmi.failure?.let { " failure=$it" } ?: ""),
+            )
+            val stored = selectedManagerPackage()
+            val plan = HandoffResolver.resolve(release, ksu, currentKmi, magisk, stored)
+            /* A stored choice is a preference, not an exclusion: an
+             * installed-but-infeasible choice is kept and logged; only a
+             * vanished package is cleared (deliberately stricter than the
+             * route/carrier self-healing — a manager is a user choice). */
+            if (stored != null && !packageInstalled(stored)) {
+                setSelectedManagerPackage(null)
+                Log.i(LogTag, "handoff: stored manager $stored is not installed; cleared")
+            } else if (stored != null && plan.feasible.isNotEmpty() &&
+                plan.feasible.none { it.manager.packageName == stored }
+            ) {
+                Log.i(
+                    LogTag,
+                    "handoff: selected:$stored infeasible — using " +
+                        plan.feasible.first().manager.packageName,
+                )
+            }
+            Log.i(LogTag, "handoff: ${audit.summary()}")
+            if (plan.isEmpty) {
+                val lines = HandoffResolver.familyLines(plan, stored)
+                lines.forEach { Log.i(LogTag, "handoff: $it") }
+                /* Two different failures look alike from the run log: no
+                 * manager at all, and a manager hidden by the OS. The audit
+                 * says which; the refusal keeps the family lines and adds it. */
+                val failure = if (audit.canAsk || audit.possiblyFiltered) {
+                    PreflightFailure.APP_LIST_RESTRICTED
+                } else {
+                    PreflightFailure.NO_ROOT_MANAGER
+                }
+                return@withContext PreflightResult.Blocked(
+                    failure,
+                    lines + "handoff: ${audit.summary()}",
+                )
+            }
+            PreflightResult.Passed(plan, audit.summary())
         }
+
+    private fun packageInstalled(packageName: String): Boolean =
+        runCatching { appContext.packageManager.getPackageInfo(packageName, 0) }.isSuccess
 
     /**
      * Mirror of `lock_anchor.cpp`'s boot-scoped decision. Returns the blocking
@@ -972,10 +939,19 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     override suspend fun runExploit(
         config: ProfileConfig,
+        plan: HandoffResolution,
         onLog: (String) -> Unit,
     ): Int =
         withDebugAttackLog("direct", onLog, measure = true) { archivedLog, debugDir, runDir, writeSidecar ->
-            runExploitBinary(config, "libghostlock.so", archivedLog, debugDir, runDir, writeSidecar)
+            runExploitBinary(
+                config,
+                plan,
+                "libghostlock.so",
+                archivedLog,
+                debugDir,
+                runDir,
+                writeSidecar,
+            )
         }
 
     override fun timerProfileDocument(): String? =
@@ -992,7 +968,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             archivedLog(
                 "<s> timer document ${document.length}B sha256=${sha256Of(document)}",
             )
-            shizukuRunner.runTimer(document, "probe", selectedManagerPackage(), archivedLog)
+            shizukuRunner.runTimer(document, "probe", emptyList(), archivedLog)
         }
     }
 
@@ -1001,7 +977,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         currentBootId(),
     )
 
-    override suspend fun runTimerRoute(onLog: (String) -> Unit): Int = withContext(Dispatchers.IO) {
+    override suspend fun runTimerRoute(
+        plan: HandoffResolution,
+        onLog: (String) -> Unit,
+    ): Int = withContext(Dispatchers.IO) {
         val bootId = currentBootId()
         val lastAttempt = preferences.getString(PrefTimerAttemptBoot, null)
         if (!TimerBootContract.allowsRun(lastAttempt, bootId)) {
@@ -1040,7 +1019,8 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             archivedLog(
                 "<s> timer document ${document.length}B sha256=${sha256Of(document)} mode=fake",
             )
-            shizukuRunner.runTimer(document, "fake", selectedManagerPackage(), archivedLog)
+            logHandoff(plan, archivedLog, null)
+            shizukuRunner.runTimer(document, "fake", HandoffWire.encode(plan), archivedLog)
         }
         if (code == TimerVerdict.NotStarted) {
             /* Shizuku was not ready / the tool never launched: the boot is
@@ -1077,6 +1057,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     override suspend fun runExploitWithShizuku(
         config: ProfileConfig,
+        plan: HandoffResolution,
         onLog: (String) -> Unit,
     ): Int {
         /* The Shizuku service runs as uid 2000 and cannot write the app's run
@@ -1126,11 +1107,12 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     }
                     logProfileDigest(archivedLog, profileBlob)
                     dumpRuntimeProfile(archivedLog, writeSidecar, release, profileBlob)
+                    logHandoff(plan, archivedLog, runDir)
                     archivedLog("<b> starting UserService")
                     resetRunState()
                     shizukuRunner.run(
-                        safeModeEnabled, forceAttackTest, profileBlob, debugDir,
-                        selectedManagerPackage(), archivedLog,
+                        safeModeEnabled, profileBlob, debugDir,
+                        HandoffWire.encode(plan), archivedLog,
                     ) { step, status ->
                         if (status == "disabled") clearRunState() else applyRunStatus(step, status)
                     }
@@ -1349,27 +1331,69 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
      * libc++, triggers init, runs the root script over the init shell and
      * restores the blocks. */
     /**
-     * The module chain's staged manager: the root script installs Magisk from
-     * this directory. Only the profile-driven pair supplies it — there is no
-     * marker file, so a W1 run never inherits a Magisk handoff. The module
-     * itself is loaded by the init stub, not by the script, so no module path
-     * is exported here (the stage reports the delivered target from its plan).
+     * The transport: stages every feasible target of the plan into this
+     * process's sandbox, in attempt order. A target whose payload cannot be
+     * staged is dropped (and logged); an empty result is a run-start failure
+     * past the precondition. The layout is one directory/file per target:
+     * `ksu-<n>` for a ksud and `magiskbin` for the Magisk libs, so every entry
+     * of `GHOSTLOCK_HANDOFF_TARGETS` names a source this uid can read.
      */
-    private fun handoffEnv(magiskBin: File?): Map<String, String> =
-        if (magiskBin == null) {
-            emptyMap()
-        } else {
-            mapOf(
-                "GHOSTLOCK_HANDOFF" to "magisk",
-                "GHOSTLOCK_MAGISK_BIN" to magiskBin.absolutePath,
-            )
-        }
+    private suspend fun stageHandoffTargets(
+        plan: HandoffResolution,
+        onLog: (String) -> Unit,
+    ): List<HandoffTarget> = withContext(Dispatchers.IO) {
+        val staged = ArrayList<HandoffTarget>(plan.feasible.size)
+        for ((index, verdict) in plan.feasible.withIndex()) {
+            when (val manager = verdict.manager) {
+                is RootManager.Ksu -> {
+                    val spec = manager.ksudPath
+                    val dest = File(filesDir, "ksu-$index")
+                    if (!KsudPayload.readable(spec)) {
+                        onLog(
+                            "<k> handoff: dropped ${manager.packageName} " +
+                                "(payload missing: $spec)",
+                        )
+                        continue
+                    }
+                    val ok = runCatching {
+                        check(KsudPayload.copyTo(spec, dest)) { "copy failed" }
+                        Os.chmod(dest.absolutePath, 448)
+                    }.isSuccess
+                    if (!ok) {
+                        onLog("<k> handoff: dropped ${manager.packageName} (staging failed)")
+                        continue
+                    }
+                    onLog(
+                        "<k> handoff: staged ${manager.kind.wire}:${manager.packageName} " +
+                            "kmi=${verdict.kmi ?: "none"}",
+                    )
+                    staged += HandoffTarget(manager, dest.absolutePath, verdict.kmi)
+                }
 
-    /** One resolved module-chain run: the staged pair and the staged manager. */
+                is RootManager.Magisk -> {
+                    val dest = File(filesDir, "magiskbin")
+                    val result = MagiskStage.stage(appContext, dest, manager.packageName)
+                    if (result == null) {
+                        onLog(
+                            "<k> handoff: dropped ${manager.packageName} " +
+                                "(cannot stage the manager binaries)",
+                        )
+                        continue
+                    }
+                    onLog(
+                        "<k> handoff: staged ${manager.kind.wire}:${result.packageName}",
+                    )
+                    staged += HandoffTarget(manager, result.dir.absolutePath, null)
+                }
+            }
+        }
+        staged
+    }
+
+    /** One resolved module-chain run: the staged pair. */
     private data class ModuleRun(
         val moduleFile: File,
         val vendorFiles: List<String>,
-        val magiskBin: File,
     )
 
     private val crashDumpPath = "/apex/com.android.runtime/bin/crash_dump64"
@@ -1384,7 +1408,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         plan: File,
         mode: String,
         onLog: (String) -> Unit,
-        magiskBin: File? = null,
+        /** The plan's staged targets, in attempt order (the root script's list). */
+        targets: List<HandoffTarget>,
+        /**
+         * The staged switch module's file. The root script reads its `.modinfo`
+         * for the kernel module name (`name=`), so the end-of-run unload cannot
+         * disagree with what was actually loaded. Absent on the W1 pipelines.
+         */
+        moduleKo: File? = null,
         /** Per-run root-script log; absent keeps the legacy shared file. */
         ksuLog: File? = null,
     ): Int {
@@ -1409,7 +1440,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 if (ksuLog != null) {
                     environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
                 }
-                environment().putAll(handoffEnv(magiskBin))
+                if (moduleKo != null) {
+                    environment()["GHOSTLOCK_MODULE_KO"] = moduleKo.absolutePath
+                }
+                /* The ordered list is the transport; the native writes it, with
+                 * the script's other parameters, into the sidecar beside the
+                 * script — the init shell does not inherit this environment. */
+                environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(targets)
             }
         val code = runProcess(command, onLog = onLog, captureOutput = true, timeoutSeconds = 120L)
         onLog("<b> second way: dirtyfrag mode=$mode exited code=$code")
@@ -1441,6 +1478,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     private suspend fun runDirtyfragStage(
         onLog: (String) -> Unit,
         debugDir: String?,
+        targets: List<HandoffTarget>,
         run: ModuleRun? = null,
     ): Int {
         /* One log per stage run: the script appends, so a shared file made a
@@ -1504,7 +1542,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     auxHelper = helper,
                 )
                 val installCode =
-                    runStage(installPlan, "aux-install", onLog, run.magiskBin, stageKsuLog)
+                    runStage(
+                        installPlan,
+                        "aux-install",
+                        onLog,
+                        targets = targets,
+                        moduleKo = run.moduleFile,
+                        ksuLog = stageKsuLog,
+                    )
                 onLog("<k> second way: bridge install code=$installCode")
                 if (installCode != 0) return 1
             }
@@ -1559,7 +1604,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 else -> "full"
             }
             onLog("<k> second way: mode=$dirtyfragMode")
-            return runStage(plan, dirtyfragMode, onLog, run?.magiskBin, stageKsuLog)
+            return runStage(
+                plan,
+                dirtyfragMode,
+                onLog,
+                targets = targets,
+                moduleKo = run?.moduleFile,
+                ksuLog = stageKsuLog,
+            )
         } finally {
             runCatching { transform.close() }
             runCatching { spiObj.close() }
@@ -1569,6 +1621,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     private suspend fun runExploitBinary(
         config: ProfileConfig,
+        plan: HandoffResolution,
         binaryName: String,
         onLog: (String) -> Unit,
         debugDir: String?,
@@ -1579,14 +1632,17 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         return try {
             val binary = File(appContext.applicationInfo.nativeLibraryDir, binaryName)
             require(binary.isFile) { "missing native binary: ${binary.absolutePath}" }
-            /* A module-only profile hands off to Magisk, not KernelSU: its
-             * chain never runs the native W1 or the ksud late-load, so a
-             * device without a KernelSU manager is not refused. A hybrid order
-             * (module plus a W1 entry) still stages the manager. */
-            val moduleOnly = config.module != null &&
-                config.pipelineOrder.isNotEmpty() &&
-                config.pipelineOrder.all { it == "module" }
-            if (!moduleOnly && !stageKsud(workDir, onLog)) return 1
+            /* The transport: every feasible target is staged before the run
+             * decides anything, and the same list rides each stage invocation.
+             * A plan whose every payload vanished fails here — past the
+             * precondition, so it is a run-start failure with a log line, not
+             * the no-manager dialog. */
+            logHandoff(plan, onLog, runDir)
+            val targets = stageHandoffTargets(plan, onLog)
+            if (targets.isEmpty()) {
+                onLog("<k> error: no handoff target could be staged; refusing to start the exploit")
+                return 1
+            }
             // U01-S14: a per-run KernelSU log path so a previous run's markers
             // can never satisfy the handoff probe; passed to the native process.
             val ksuLog = File(workDir, ksuLogName(System.currentTimeMillis()))
@@ -1694,28 +1750,49 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                                     val staged = BundledModule.stage(
                                         appContext,
                                         spec,
+                                        config.release,
                                         File(filesDir, "modules"),
                                     )
-                                    if (staged == null) {
-                                        "module asset missing or asset_sha256 mismatch"
-                                    } else {
-                                        val magisk = MagiskStage.stage(
-                                            appContext,
-                                            File(filesDir, "magiskbin"),
-                                        )
-                                        if (magisk == null) {
-                                            "Magisk manager is not installed or cannot be staged"
-                                        } else {
-                                            onLog(
-                                                "<k> module pair: ${spec.asset} " +
-                                                    "(sha256 ok), magisk=${magisk.packageName}",
-                                            )
-                                            moduleRun = ModuleRun(
-                                                moduleFile = staged,
-                                                vendorFiles = spec.vendorFiles,
-                                                magiskBin = magisk.dir,
-                                            )
-                                            null
+                                    when (staged) {
+                                        is BundledModule.StageResult.Failed -> staged.reason
+                                        is BundledModule.StageResult.Ok -> {
+                                            val pair = staged.staged
+                                            /* The module entry consumes the plan: any
+                                             * staged manager is a handoff target —
+                                             * the module opens the window and the
+                                             * script attempts the list (KSU and
+                                             * Magisk alike). */
+                                            val handoff = targets.firstOrNull()
+                                            if (handoff == null) {
+                                                "no handoff target is staged"
+                                            } else {
+                                                onLog(
+                                                    "<k> module pair: ${spec.asset} " +
+                                                        "(sha256 ok, patched=" +
+                                                        "${if (pair.patched) 1 else 0}), " +
+                                                        "handoff=" +
+                                                        "${handoff.manager.kind.wire}:" +
+                                                        "${handoff.manager.packageName}",
+                                                )
+                                                onLog(
+                                                    ("<k> module layout: asset=0x%08x " +
+                                                        "profile=0x%08x patched=%d").format(
+                                                        pair.assetLayout,
+                                                        pair.profileLayout,
+                                                        if (pair.patched) 1 else 0,
+                                                    ),
+                                                )
+                                                onLog(
+                                                    "<k> module delivered: " +
+                                                        "sha256=${pair.deliveredSha256} " +
+                                                        "(canonical ${pair.canonicalSha256})",
+                                                )
+                                                moduleRun = ModuleRun(
+                                                    moduleFile = pair.file,
+                                                    vendorFiles = spec.vendorFiles,
+                                                )
+                                                null
+                                            }
                                         }
                                     }
                                 }
@@ -1741,7 +1818,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 onLog("<b> pipeline=module: no W1; starting the DirtyFrag stage")
                 resetRunState()
                 val run = moduleRun ?: error("module pipeline selected without a staged pair")
-                val moduleCode = runDirtyfragStage(onLog, debugDir, run)
+                val moduleCode = runDirtyfragStage(onLog, debugDir, targets, run)
                 onLog("<b> pipeline=module: stage exited code=$moduleCode")
                 return moduleCode
             }
@@ -1793,9 +1870,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 "--ghostlock-app-call",
                 "--enable-status-record",
             )
-            if (forceAttackTest) {
-                argv += "--force-attack"
-            }
             if (pipeline == "dirtyfrag") {
                 /* Stop after W1 (SELinux permissive) and run the DirtyFrag stage. */
                 argv += "--w1-only"
@@ -1812,6 +1886,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     environment()["TMPDIR"] = workDir.absolutePath
                     environment()["HOME"] = workDir.absolutePath
                     environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
+                    /* The ordered handoff list: this process writes the root
+                     * script on the full chain paths and hands it to the
+                     * victim's shell; the sidecar beside the script carries the
+                     * same entries (the shell does not inherit this env). */
+                    environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(targets)
                     /* The user-authoritative vr.ko choices; the native resolves Auto. */
                     environment()["GHOSTLOCK_VRKO_TAG_CLEAR"] = vrKoTagClear.wire
                     environment()["GHOSTLOCK_VRKO_SELINUX_BLOCK"] = vrKoSelinuxBlock.wire
@@ -1842,7 +1921,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 onLog("<b> native exited code=$nativeCode")
                 if (pipeline == "dirtyfrag" && nativeCode == 0) {
                     onLog("<b> pipeline=dirtyfrag: W1 done; starting the DirtyFrag stage")
-                    runDirtyfragStage(onLog, debugDir)
+                    runDirtyfragStage(onLog, debugDir, targets)
                 } else {
                     nativeCode
                 }
@@ -2089,10 +2168,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         shizukuEnabled = prefs.getBoolean("shizuku_enabled", false)
     }
 
-    private fun restoreForceAttackTest() {
-        forceAttackTest = preferences.getBoolean(PrefForceAttackTest, false)
-    }
-
     private fun restoreVrKoTagClear() {
         vrKoTagClear = readVrKoMode(PrefVrKoTagClear)
     }
@@ -2152,61 +2227,40 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     private fun firstValidProperty(vararg keys: String): String? = keys.asSequence().firstNotNullOfOrNull { validDeviceName(systemProperty(it)) }
 
     /**
-     * Find a late-load-capable ksud and stage it into [workDir]/ksud.
-     *
-     * Returns false when no suitable manager exists; the caller must then
-     * refuse to start the exploit (and say why in the run log).
+     * The handoff family lines (one per family) into the run log and the run
+     * store's meta, plus every candidate verdict into the meta. A projection
+     * of the plan, never stored state.
      */
-    private suspend fun stageKsud(workDir: File, onLog: (String) -> Unit): Boolean = withContext(Dispatchers.IO) {
-        val preflight = preflightManager.also { preflightManager = null }
-        val chosen = if (preflight != null &&
-            SystemClock.elapsedRealtime() - preflight.first <= PreflightManagerMaxAgeMs &&
-            File(preflight.second.path).isFile
-        ) {
-            /* The pre-flight just ran the same scan; reuse its choice instead of
-             * paying the package/ELF scan twice per run. The freshness and
-             * existence checks above fall back to a fresh scan. */
-            onLog(
-                "<k> ksud: using pre-flight selection ${preflight.second.packageName} " +
-                    "${preflight.second.path} [${preflight.second.verdict}]",
-            )
-            preflight.second
-        } else {
-            val candidates = runCatching { ManagerScanner.scan(appContext) }.getOrElse {
-                onLog("<k> error: ksud scan failed: ${it.message}")
-                return@withContext false
-            }
-            val suitable = candidates.filter { it.suitable }
-            onLog("<k> ksud scan: ${candidates.size} candidate(s), ${suitable.size} suitable")
-            candidates.forEach {
-                onLog("<k>   ${it.packageName}: ${it.path} [${it.verdict}]")
-            }
-            val resolved = ManagerScanner.resolve(candidates, selectedManagerPackage())
-            if (resolved == null) {
-                onLog("<k> error: no suitable ksud found; refusing to start the exploit")
-                return@withContext false
-            }
-            if (suitable.size > 1) {
-                onLog(
-                    "<k> ksud: ${suitable.size} suitable; using ${resolved.packageName} " +
-                        "(Advanced -> Root manager to change)",
+    private fun logHandoff(plan: HandoffResolution, onLog: (String) -> Unit, runDir: String?) {
+        val stored = selectedManagerPackage()
+        val lines = HandoffResolver.familyLines(plan, stored)
+        for ((kind, line) in HandoffKind.entries.zip(lines)) {
+            onLog("<k> $line")
+            /* The meta store replaces a line by its key, so the one key per
+             * family is spelled `handoff.<kind>`; the run log keeps the
+             * `handoff=<kind>` form. */
+            runDir?.let {
+                RunLogStore.appendMeta(
+                    File(it),
+                    "handoff.${kind.wire}=${line.substringAfter("state=")}",
                 )
             }
-            resolved
         }
-        val output = File(workDir, "ksud")
-        runCatching {
-            output.delete()
-            File(chosen.path).inputStream().use { input ->
-                output.outputStream().use { input.copyTo(it) }
+        if (runDir != null) {
+            val meta = File(runDir)
+            for ((index, verdict) in plan.verdicts.withIndex()) {
+                val path = when (val manager = verdict.manager) {
+                    is RootManager.Ksu -> manager.ksudPath
+                    is RootManager.Magisk -> manager.nativeLibDir.orEmpty()
+                }
+                RunLogStore.appendMeta(
+                    meta,
+                    "handoff-candidate.$index=${verdict.manager.kind.wire}:" +
+                        "${verdict.manager.packageName} path=$path " +
+                        "state=${verdict.state.name.lowercase()} reason=${verdict.reason}",
+                )
             }
-            Os.chmod(output.absolutePath, 448)
-        }.onFailure {
-            onLog("<k> error: cannot stage ksud from ${chosen.path}: ${it.message}")
-            return@withContext false
         }
-        onLog("<k> ksud selected: ${chosen.packageName} ${chosen.path} [${chosen.verdict}]")
-        true
     }
 
     private suspend fun runProcess(
@@ -2348,13 +2402,3 @@ internal fun releaseSupportedByProfileSources(
     bundledReleases: Set<String>,
     importedSelected: Boolean,
 ): Boolean = release in bundledReleases || importedSelected
-
-/**
- * The timer analyzer's no-BTF layout template for a release, or null when no
- * template applies. Only the 5.10 series has one (the labelled `5.10`
- * template); 6.x images carry BTF and supply their own facts. Releases spell
- * the series `5.10.<patch>-…` — the dash follows the patch level, not the
- * minor, so `startsWith("5.10-")` matches nothing.
- */
-internal fun timerLayoutTemplate(release: String): String? =
-    if (release.startsWith("5.10.")) "5.10" else null

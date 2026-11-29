@@ -16,7 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.sesame.app.R
 import com.sesame.app.RunStatusService
 import com.sesame.app.data.BundledModule
-import com.sesame.app.data.MagiskStage
+import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
 import com.sesame.app.data.OptionDecision
 import com.sesame.app.data.OptionPlan
@@ -121,12 +121,21 @@ sealed interface GhostlockEffect {
     /** Ask the platform for POST_NOTIFICATIONS (the run-status surface). */
     data object RequestNotificationPermission : GhostlockEffect
 
+    /** Ask the platform for the OEM app-list permission (TAF 108-2022). */
+    data object RequestAppListPermission : GhostlockEffect
+
+    /** Open this app's system settings page (a permanent app-list denial). */
+    data object OpenAppSettings : GhostlockEffect
+
     /** Open the selected KernelSU manager's own UI (user-initiated). */
     data class OpenManager(val packageName: String) : GhostlockEffect
 }
 
 /** How often the report sheet re-reads the Shizuku verdict while it is open. */
 private const val CrashVerdictPollMs = 1_500L
+
+/** How many times the app-list permission dialog has been requested (prefs). */
+private const val APP_LIST_ASKS_KEY = "app_list_permission_asks"
 
 /** True when the evidence already carries a kernel log or a full imported report. */
 private fun CrashEvidenceInfo?.hasKernelEvidence(): Boolean =
@@ -265,7 +274,6 @@ class GhostlockViewModel(
     private val advancedActionsImpl = object : AdvancedActions {
         override fun close() = onCloseAdvanced()
         override fun openRunSettings() = onOpenRunSettings()
-        override fun forceAttackChanged(enabled: Boolean) = toggleForceAttackTest(enabled)
         override fun openManagerPicker() = onOpenManagerPicker()
         override fun openParameters() = onOpenParameters()
         override fun openMeasurements() = onOpenMeasurements()
@@ -323,7 +331,10 @@ class GhostlockViewModel(
             syscall: String?,
             carrier: String?,
             dirtyFragOn: Boolean?,
-        ) = this@GhostlockViewModel.onRouteMatrixSave(backend, syscall, carrier, dirtyFragOn)
+            lockSource: String?,
+        ) = this@GhostlockViewModel.onRouteMatrixSave(
+            backend, syscall, carrier, dirtyFragOn, lockSource,
+        )
         override fun onStrideOptionSelected(value: Int) =
             this@GhostlockViewModel.onStrideOptionSelected(value)
 
@@ -425,10 +436,20 @@ class GhostlockViewModel(
     /** The notification rationale is offered once per process. */
     private var notificationRationaleShown = false
 
+    /** The app-list rationale was deferred behind another dialog this launch. */
+    private var pendingAppListPrompt = false
+
+    /** The run the user tapped, refused for the app-list state; re-run on grant. */
+    private var pendingRunRetry: (() -> Unit)? = null
+
+    private fun appListPrefs() =
+        application.getSharedPreferences("ghostlock_prefs", Context.MODE_PRIVATE)
+
     fun initialize() {
         if (initialized) return
         initialized = true
         maybeAskNotificationPermission()
+        maybeAskAppListPermission()
         repository.setShizukuStatusListener { refreshAccessStatus() }
         viewModelScope.launch {
             refreshSnapshot()
@@ -502,7 +523,7 @@ class GhostlockViewModel(
     private fun applyExecutionConfig(config: ProfileConfig) {
         /* The run consumes exactly this resolution (D7); nothing re-loads later. */
         resolvedProfile = config
-        val (moduleAssetVerified, magiskManager) = moduleFacts(config)
+        val (moduleAssetVerified, moduleManager) = moduleFacts(config)
         mutableState.update { state ->
             state.copy(
                 session = state.session.copy(
@@ -523,7 +544,7 @@ class GhostlockViewModel(
                         pipelineOrder = config.pipelineOrder,
                         module = config.module,
                         moduleAssetVerified = moduleAssetVerified,
-                        magiskManager = magiskManager,
+                        moduleManager = moduleManager,
                     ),
                 ),
             )
@@ -532,13 +553,14 @@ class GhostlockViewModel(
 
     /**
      * The module chain's delivery facts: whether the bundled `.ko` matches its
-     * declared hash, and which installed Magisk manager the root script can
-     * stage. Both are cheap enough to re-read on every resolution, and the
-     * chain refuses to start when either is absent.
+     * declared hash, and the first installed manager of either family (the
+     * handoff itself is decided by the run's precondition). Both are cheap
+     * enough to re-read on every resolution.
      */
     private fun moduleFacts(config: ProfileConfig?): Pair<Boolean, String?> {
         val module = config?.module ?: return false to null
-        return BundledModule.verify(application, module) to MagiskStage.installed(application)
+        return BundledModule.verify(application, module) to
+            ManagerScanner.installedManager(application)
     }
 
     /** Recomputes the facts the home merge would change; cheap, runs on IO. */
@@ -1323,13 +1345,6 @@ class GhostlockViewModel(
         ) }
     }
 
-    fun toggleForceAttackTest(enabled: Boolean) {
-        repository.setForceAttackTest(enabled)
-        mutableState.update { it.copy(
-            session = it.session.copy(runSettings = it.session.runSettings.copy(forceAttackTestEnabled = enabled)),
-        ) }
-    }
-
     fun setVrKoTagClear(mode: VrKoMode) {
         repository.setVrKoTagClear(mode)
         mutableState.update { it.copy(
@@ -1368,9 +1383,16 @@ class GhostlockViewModel(
     fun chooseRoute() {
         val profile = resolvedProfile ?: return
         /* One entry on the home row; the sheet renders the backend banners and
-         * applies each choice as it is tapped. */
+         * applies each choice as it is tapped. The lock capability is parsed
+         * here, on open, so it cannot go stale with a previous selection. */
         mutableState.update {
-            it.copy(overlay = it.overlay.copy(dialog = AppDialog.RouteMatrix))
+            it.copy(
+                overlay = it.overlay.copy(
+                    dialog = AppDialog.RouteMatrix(
+                        profileController.lockState(profile.release),
+                    ),
+                ),
+            )
         }
     }
 
@@ -1386,6 +1408,7 @@ class GhostlockViewModel(
         syscall: String?,
         carrier: String?,
         dirtyFragOn: Boolean?,
+        lockSource: String?,
     ) {
         val snapshot = kernelSnapshot ?: return
         val release = snapshot.kernelRelease
@@ -1403,6 +1426,9 @@ class GhostlockViewModel(
                 if (dirtyFragOn != null) {
                     runCatching { profileController.selectDirtyFrag(release, dirtyFragOn) }
                 }
+                if (lockSource != null) {
+                    runCatching { profileController.selectLockSource(release, lockSource) }
+                }
             }
             runCatching { profileController.selectRoute(release, selected) }
             withContext(Dispatchers.Main) {
@@ -1412,6 +1438,9 @@ class GhostlockViewModel(
                 appendLog("route: $selected")
                 if (syscall != null && carrier != null && selected != Timer98260.BLOCK_KEY) {
                     appendLog("carrier: $syscall $carrier")
+                }
+                if (lockSource != null && selected != Timer98260.BLOCK_KEY) {
+                    appendLog("lock source: $lockSource")
                 }
                 if (dirtyFragOn != null) {
                     appendLog(
@@ -1517,8 +1546,26 @@ class GhostlockViewModel(
     /** The timer run, with the same operation/status plumbing as the native run. */
     private fun runTimerNow() {
         viewModelScope.launch {
+            /* The same precondition as every other route, in the app process:
+             * the timer's fake endgame opens the permissive window the
+             * manager handoff needs, so a run with no feasible manager is
+             * refused here with both families' reasons. */
+            val preflight = withContext(Dispatchers.IO) {
+                repository.preflight(useShizuku = true)
+            }
+            val plan = when (preflight) {
+                is PreflightResult.Blocked -> {
+                    appendLog("<s> error: no feasible root manager")
+                    preflight.reasons.forEach { appendLog("<s> $it") }
+                    showPreflightNotice(preflight) { onRunTimer() }
+                    return@launch
+                }
+
+                is PreflightResult.Passed -> preflight.plan
+            }
             if (!beginOperation()) return@launch
             clearLog()
+            preflight.appList?.let { appendLog("<k> handoff: $it") }
             send(GhostlockEffect.KeepScreenAwake(true))
             mutableState.update {
                 it.copy(session = it.session.copy(run = it.session.run.copy(status = RunStatus.Running, startedAtMs = System.currentTimeMillis())))
@@ -1535,7 +1582,7 @@ class GhostlockViewModel(
             )
             withContext(Dispatchers.IO) {
                 try {
-                    val code = runCatching { repository.runTimerRoute(::appendLog) }
+                    val code = runCatching { repository.runTimerRoute(plan, ::appendLog) }
                         .getOrElse { error ->
                             appendLog("<s> error: ${error.message}")
                             1
@@ -1619,8 +1666,21 @@ class GhostlockViewModel(
      */
     fun runTimerRouteCheck() {
         viewModelScope.launch {
+            val plan = when (
+                val preflight = withContext(Dispatchers.IO) {
+                    repository.preflight(useShizuku = true)
+                }
+            ) {
+                is PreflightResult.Blocked -> {
+                    appendLog("<s> error: no feasible root manager")
+                    preflight.reasons.forEach { appendLog("<s> $it") }
+                    return@launch
+                }
+
+                is PreflightResult.Passed -> preflight.plan
+            }
             val code = runCatching {
-                withContext(Dispatchers.IO) { repository.runTimerRoute(::appendLog) }
+                withContext(Dispatchers.IO) { repository.runTimerRoute(plan, ::appendLog) }
             }.getOrElse { error ->
                 appendLog("<s> error: ${error.message}")
                 1
@@ -1672,13 +1732,17 @@ class GhostlockViewModel(
         }
         viewModelScope.launch {
             /* Run-start pre-flight: class-1 checks stop the run before the log
-             * sheet opens, so no run-store entry and no native are created. */
-            when (val preflight = withContext(Dispatchers.IO) { repository.preflight(useShizuku) }) {
+             * sheet opens, so no run-store entry and no native are created.
+             * The plan it returns is the run's handoff decision — passed to
+             * the run, never stored. */
+            val preflight = withContext(Dispatchers.IO) { repository.preflight(useShizuku) }
+            val plan = when (preflight) {
                 is PreflightResult.Blocked -> {
-                    showPreflightNotice(preflight.failure)
+                    showPreflightNotice(preflight) { runExploit() }
                     return@launch
                 }
-                PreflightResult.Passed -> Unit
+
+                is PreflightResult.Passed -> preflight.plan
             }
             if (!beginOperation()) return@launch
             /* A new run is a new log: the sheet must never open on the
@@ -1686,6 +1750,7 @@ class GhostlockViewModel(
              * Without this the list accumulated across operations and read as
              * "nothing new during execution". */
             clearLog()
+            preflight.appList?.let { appendLog("<k> handoff: $it") }
             send(GhostlockEffect.KeepScreenAwake(true))
             mutableState.update { it.copy(session = it.session.copy(run = it.session.run.copy(status = RunStatus.Running, startedAtMs = System.currentTimeMillis()))) }
             /* A foreground service keeps the app's uid out of the cached
@@ -1698,7 +1763,7 @@ class GhostlockViewModel(
             appendLog("==== start ${if (useShizuku) "Shizuku/V20" else "base"} ====")
             withContext(Dispatchers.IO) {
                 try {
-                    val code = runExploitUseCase(config, useShizuku, ::appendLog)
+                    val code = runExploitUseCase(config, useShizuku, plan, ::appendLog)
                     appendLog(if (code == 0) "result: exploit completed" else "result: exploit failed (exit code=$code)")
                     appendLog("exit code=$code")
                     finishRunStatus(code)
@@ -1717,6 +1782,8 @@ class GhostlockViewModel(
         val dirtyfrag = text.contains("pipeline=dirtyfrag")
         val rooted = code == 0 && (
             text.contains("KernelSU ready") ||
+                text.contains("root manager ready") ||
+                text.contains("HANDOFF-SUMMARY handoff=ok") ||
                 text.contains("RESULT=OK") ||
                 /* The timer route's own success markers: the module loaded and
                  * the tool parked holding the fake cred page. */
@@ -1783,6 +1850,71 @@ class GhostlockViewModel(
         }
     }
 
+    /**
+     * The OEM app-list permission (TAF 108-2022,
+     * `com.android.permission.GET_INSTALLED_APPS`), offered at startup whenever
+     * the OS defines it and this app does not hold it. Detection success never
+     * suppresses the ask: probe-first keeps known managers working while the
+     * grant is missing, but the whole-device scan and unknown forks need it.
+     * The only deferral is dialog ordering — one overlay at a time.
+     */
+    private fun maybeAskAppListPermission() {
+        val state = runCatching { repository.appListPermission() }.getOrNull() ?: return
+        if (!state.canAsk) return
+        if (mutableState.value.overlay.dialog != null) {
+            pendingAppListPrompt = true
+            return
+        }
+        showAppListPrompt(null)
+    }
+
+    /** The rationale dialog, optionally carrying the refusal's reason lines. */
+    private fun showAppListPrompt(message: String?) {
+        pendingAppListPrompt = false
+        mutableState.update {
+            it.copy(
+                overlay = it.overlay.copy(dialog = AppDialog.AppListPermission(
+                    titleRes = R.string.app_list_permission_title,
+                    messageRes = R.string.app_list_permission_message,
+                    message = message.orEmpty(),
+                )),
+            )
+        }
+    }
+
+    /**
+     * The platform permission result. A grant re-scans the support snapshot
+     * and, when the dialog came from a refused Run, retries that run once. A
+     * permanent denial (no dialog will be shown again, after a previous ask)
+     * offers the system settings page instead.
+     */
+    fun onAppListPermissionResult(granted: Boolean, canAskAgain: Boolean) {
+        if (granted) {
+            appendLog("permission: app-list granted; the whole-device scan is enabled")
+            viewModelScope.launch { runCatching { refreshSnapshot() } }
+            val retry = pendingRunRetry
+            pendingRunRetry = null
+            retry?.invoke()
+            return
+        }
+        appendLog(
+            "permission: app-list denied" +
+                if (canAskAgain) "" else " (the system will not show the dialog again)",
+        )
+        val asks = appListPrefs().getInt(APP_LIST_ASKS_KEY, 0)
+        pendingRunRetry = null
+        if (!canAskAgain && asks >= 2) {
+            mutableState.update {
+                it.copy(
+                    overlay = it.overlay.copy(dialog = AppDialog.AppListSettings(
+                        titleRes = R.string.app_list_permission_title,
+                        messageRes = R.string.app_list_permission_settings_message,
+                    )),
+                )
+            }
+        }
+    }
+
     /** User-initiated: open the selected (or auto-resolved) manager's UI. */
     fun onOpenManager() {
         val selected = state.value.session.access.selectedManagerPackage
@@ -1792,7 +1924,7 @@ class GhostlockViewModel(
         }
         viewModelScope.launch {
             val packageName = runCatching {
-                repository.managerCandidates().firstOrNull { it.suitable }?.packageName
+                repository.managerCandidates().firstOrNull { it.feasible }?.packageName
             }.getOrNull()
             send(
                 if (packageName != null) {
@@ -1815,7 +1947,48 @@ class GhostlockViewModel(
         ) }
     }
 
-    private fun showPreflightNotice(failure: PreflightFailure) {
+    /**
+     * The run-start refusal. [retry] re-runs the tapped route after an
+     * app-list grant; it is only stored when this dialog is the one that
+     * offered the grant.
+     */
+    private fun showPreflightNotice(blocked: PreflightResult.Blocked, retry: (() -> Unit)? = null) {
+        if (blocked.failure == PreflightFailure.APP_LIST_RESTRICTED) {
+            val state = runCatching { repository.appListPermission() }.getOrNull()
+            val message = application.getString(R.string.preflight_app_list_intro) +
+                "\n" + blocked.reasons.joinToString("\n")
+            pendingRunRetry = retry?.takeIf { state?.canAsk == true }
+            val dialog = if (state?.canAsk == true) {
+                AppDialog.AppListPermission(
+                    titleRes = R.string.app_list_permission_title,
+                    message = message,
+                )
+            } else {
+                AppDialog.Notice(
+                    titleRes = R.string.preflight_app_list_title,
+                    message = message,
+                )
+            }
+            mutableState.update { it.copy(overlay = it.overlay.copy(dialog = dialog)) }
+            return
+        }
+        if (blocked.failure == PreflightFailure.NO_ROOT_MANAGER && blocked.reasons.isNotEmpty()) {
+            /* The refusal names both families and why each was rejected; the
+             * picker's empty toast keeps its old string. */
+            val intro = application.getString(R.string.preflight_no_manager)
+            mutableState.update {
+                it.copy(
+                    overlay = it.overlay.copy(
+                        dialog = AppDialog.Notice(
+                            titleRes = R.string.manager_picker_title,
+                            message = intro + "\n" + blocked.reasons.joinToString("\n"),
+                        ),
+                    ),
+                )
+            }
+            return
+        }
+        val failure = blocked.failure
         val title: Int
         val message: Int
         when (failure) {
@@ -1835,6 +2008,11 @@ class GhostlockViewModel(
                 /* The same warning the picker used to show; the picker keeps
                  * listing/selection, the run attempt is what blocks. */
                 title = R.string.manager_picker_title
+                message = R.string.manager_picker_empty
+            }
+            PreflightFailure.APP_LIST_RESTRICTED -> {
+                /* Handled above; kept for the exhaustive assignment. */
+                title = R.string.preflight_app_list_title
                 message = R.string.manager_picker_empty
             }
         }
@@ -1989,6 +2167,13 @@ class GhostlockViewModel(
                     else -> null
                 }
                 val generated = (result as? ParseResult.Parsed)?.documentText
+                /* Debug-only: keep the exact generated document so a session
+                 * can check its shape and values without the UI export. */
+                generated?.let { text ->
+                    runCatching {
+                        application.filesDir.resolve("derive-document.json").writeText(text)
+                    }
+                }
                 val generatedMap = generated?.let { HoconSupport.parseValue(it).asValueMap() }
                 record(
                     "generated present=${generatedMap != null} " +
@@ -2012,6 +2197,62 @@ class GhostlockViewModel(
             } finally {
                 runCatching {
                     application.filesDir.resolve("derive-test.txt").writeText(out.toString())
+                }
+            }
+        }
+    }
+
+    /**
+     * Debug-only: the root-manager scan without a run (`scan_test`). It records
+     * every candidate's static KMI asset list, the device's KMI (KSU's own
+     * parser) and the membership verdict — the evidence the on-device accuracy
+     * check reads, with no exec involved.
+     */
+    fun runManagerScanCheck() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val out = StringBuilder()
+            fun record(line: String) {
+                appendLog("scan_test: $line")
+                Log.i("GhostlockScan", line)
+                out.appendLine(line)
+            }
+            try {
+                val release = System.getProperty("os.version", "").orEmpty()
+                val current = ManagerScanner.currentKmi(release)
+                record(
+                    "release=$release current=${current.value} source=${current.source} " +
+                        "failure=${current.failure}",
+                )
+                val scan = ManagerScanner.scan(application)
+                val audit = scan.visibility
+                record("visibility: ${audit.summary()}")
+                record(
+                    "visibility: userApps=${audit.userAppCount} " +
+                        "canaryCount=${audit.canaryCount} canary=${audit.canary}",
+                )
+                record(
+                    "visibility: declaredSeen=${audit.declaredSeen} " +
+                        "probedInstalled=${audit.probedInstalled}",
+                )
+                val candidates = scan.candidates
+                if (candidates.isEmpty()) record("no candidates")
+                for (candidate in candidates) {
+                    record(
+                        "${candidate.packageName} ${candidate.path} " +
+                            "suitable=${candidate.suitable} ${candidate.verdict}",
+                    )
+                    record(
+                        "  kmi provides=${candidate.kmis} " +
+                            "member=${current.value != null && current.value in candidate.kmis}",
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                record("error=${error.javaClass.simpleName}: ${error.message}")
+            } finally {
+                runCatching {
+                    application.filesDir.resolve("scan-test.txt").writeText(out.toString())
                 }
             }
         }
@@ -2100,25 +2341,28 @@ class GhostlockViewModel(
     }
 
     /**
-     * Root-manager picker: scan now (no cache), then list the candidates with
-     * their verdict plus Auto. Selecting one only records a preference; the
-     * run re-scans and refuses to start if nothing suitable is found.
+     * Root-manager picker: the resolver's verdicts over both families plus
+     * Auto. A row shows its evidence when feasible and its reason when not;
+     * only a feasible row can be stored. The run's own pre-flight is the
+     * authority — this list is the same resolution.
      */
     fun onOpenManagerPicker() {
         viewModelScope.launch {
-            /* Only suitable candidates are offered; a scan that found a
-             * mis-shaped or non-late-load binary is not a choice the user can
-             * act on. The run log still records every scanned candidate. */
             val candidates = runCatching { repository.managerCandidates() }
                 .getOrDefault(emptyList())
-                .filter { it.suitable }
             val selected = repository.selectedManagerPackage()
             managerChoices = candidates
             if (candidates.isEmpty()) {
-                /* The blocking warning belongs to the run attempt (runExploit's
-                 * pre-flight); opening the picker with nothing to list says so
-                 * briefly instead of raising the same dialog out of context. */
-                send(GhostlockEffect.Toast(R.string.manager_picker_empty))
+                /* Nothing found. If the OS defines the app-list permission and
+                 * it is off, the list may be hidden rather than empty; offer
+                 * the grant instead of claiming no manager exists. */
+                val state = runCatching { repository.appListPermission() }.getOrNull()
+                if (state?.canAsk == true) {
+                    pendingRunRetry = null
+                    showAppListPrompt(application.getString(R.string.manager_picker_app_list_message))
+                } else {
+                    send(GhostlockEffect.Toast(R.string.manager_picker_empty))
+                }
                 return@launch
             }
             val selectedIndex = candidates.indexOfFirst { it.packageName == selected }
@@ -2128,7 +2372,7 @@ class GhostlockViewModel(
                     overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
                         titleRes = R.string.manager_picker_title,
                         items = candidates.map { candidate ->
-                            "${candidate.label} (${candidate.packageName})"
+                            "${candidate.label} (${candidate.packageName}) — ${candidate.verdict}"
                         },
                         leadingResId = R.string.manager_summary_auto,
                         currentIndex = if (selectedIndex >= 0) selectedIndex else -1,
@@ -2140,8 +2384,15 @@ class GhostlockViewModel(
 
     fun onDialogItemSelected(index: Int) {
         if (managerPickerOpen) {
+            val choice = if (index == 0) null else managerChoices.getOrNull(index - 1)
+            if (choice != null && !choice.feasible) {
+                /* Installed but the rules would never use it: say why and keep
+                 * the dialog open, so the row is informative, not a trap. */
+                send(GhostlockEffect.ToastText("${choice.label}: ${choice.verdict}"))
+                return
+            }
             managerPickerOpen = false
-            val packageName = if (index == 0) null else managerChoices.getOrNull(index - 1)?.packageName
+            val packageName = choice?.packageName
             repository.setSelectedManagerPackage(packageName)
             mutableState.update { it.copy(
                 session = it.session.copy(access = it.session.access.copy(selectedManagerPackage = packageName)),
@@ -2197,19 +2448,19 @@ class GhostlockViewModel(
                     /* Page-based: the lock-source choice still applies when a
                      * safe anchor exists. */
                     if (plans.anchorOnly != null && showLockDialog(parse)) return
-                    val cut = options.cut(plans.route, plans.page, options.device)
+                    val applied = options.withAnchor(plans.page)
                         ?: return
                     appendLog("option: page (no page-free)")
-                    viewModelScope.launch { continueParsed(parse, cut) }
+                    viewModelScope.launch { continueParsed(parse, applied) }
                     return
                 }
                 val plan = choices.getOrNull(index - if (pageOffered) 1 else 0) ?: return
-                val cut = options.cut(plans.route, plan, options.device)
+                val applied = options.withAnchor(plan)
                     ?: return
                 appendLog(
                     "option: " + plan.label + if (plan.conditioned) " (needs review)" else "",
                 )
-                viewModelScope.launch { continueParsed(parse, cut) }
+                viewModelScope.launch { continueParsed(parse, applied) }
             }
 
             is ParseStep.Lock -> {
@@ -2283,11 +2534,28 @@ class GhostlockViewModel(
             dialog is AppDialog.NotificationPermission ->
                 send(GhostlockEffect.RequestNotificationPermission)
 
+            dialog is AppDialog.AppListPermission -> {
+                val prefs = appListPrefs()
+                prefs.edit().putInt(APP_LIST_ASKS_KEY, prefs.getInt(APP_LIST_ASKS_KEY, 0) + 1)
+                    .apply()
+                send(GhostlockEffect.RequestAppListPermission)
+            }
+
+            dialog is AppDialog.AppListSettings -> send(GhostlockEffect.OpenAppSettings)
             else -> Unit
         }
     }
 
     fun onDialogDismiss() {
+        val dialog = state.value.overlay.dialog
+        if (dialog is AppDialog.AppListPermission || dialog is AppDialog.AppListSettings) {
+            /* "Later" on either app-list dialog: no run retry, no re-open this
+             * launch. The startup prompt asks again on the next launch. */
+            pendingRunRetry = null
+            pendingAppListPrompt = false
+            dismissDialog()
+            return
+        }
         when (parseStep) {
             is ParseStep.Plan -> {
                 parseStep = ParseStep.Idle
@@ -2411,7 +2679,6 @@ class GhostlockViewModel(
                     ),
                     runSettings = it.session.runSettings.copy(
                         safeModeEnabled = snapshot.safeModeEnabled,
-                        forceAttackTestEnabled = snapshot.forceAttackTest,
                         vrKoTagClear = snapshot.vrKoTagClear,
                         vrKoSelinuxBlock = snapshot.vrKoSelinuxBlock,
                     ),
@@ -2438,7 +2705,7 @@ class GhostlockViewModel(
                         pipelineOrder = loaded?.pipelineOrder.orEmpty(),
                         module = loaded?.module,
                         moduleAssetVerified = moduleState.first,
-                        magiskManager = moduleState.second,
+                        moduleManager = moduleState.second,
                     ),
                 ),
                 report = it.report.copy(
@@ -2652,6 +2919,46 @@ class GhostlockViewModel(
      * one can still fill the physical pair, otherwise finish the pass.
      */
     private suspend fun advancePhys(result: ParseResult.Parsed) {
+        /* A facts-only document (ghostlock = null) means the native route is
+         * patched: the extractor emitted the shared kernel block only. The
+         * 98260 timer is the engine this flow can still deliver; a
+         * DirtyFrag-feasible image is noted, not refused, because a facts-only
+         * document cannot express its ladder. */
+        val documentMap = result.documentText?.let { text ->
+            runCatching { HoconSupport.parseValue(text).asValueMap() }.getOrNull()
+        }
+        if (documentMap != null && documentMap["ghostlock"] == null) {
+            val timerOnly = if (result.timerDerived) {
+                TimerOnlyDocument.from(result.documentText)
+            } else {
+                null
+            }
+            if (timerOnly != null) {
+                /* DirtyFrag can also be statically feasible (the ESP fix is
+                 * absent), but a facts-only document has no ghostlock block
+                 * and this flow cannot build its ladder. The timer route is
+                 * what this generation can deliver, so derive it and say so —
+                 * a working profile beats a refusal. */
+                if ((documentMap["kernel"].asValueMap()?.get("dirtyfrag") as? String) == "feasible") {
+                    appendLog(
+                        "note: DirtyFrag is statically feasible, but this facts-only " +
+                            "generation cannot build it; deriving the 98260 timer route",
+                    )
+                }
+                appendLog(
+                    "warning: the native route is patched; deriving the 98260 timer route only",
+                )
+                finishTimerOnly(result, timerOnly)
+                return
+            }
+            appendLog(
+                "error: the native route is patched and no timer block was derived; " +
+                    "no profile can be generated",
+            )
+            showNotice(R.string.parse_result_title, R.string.parse_failed)
+            markGenerationFailed()
+            return
+        }
         val next = nextPhysImage(physState(result))
         if (next != null) {
             showPhysPrompt(next, after = result)
@@ -2781,39 +3088,33 @@ class GhostlockViewModel(
         appendLog("profile generated: ${result.releases.joinToString()}")
         appendLog("result: profile generated; export it to use it")
         val options = result.options
-        /* Multi-route superset: export the document as generated. The route
-         * choice belongs to the home picker at run time, not to a generation
-         * cut. A single-route profile keeps the page/anchor plan step below. */
         val feasibleRoutes = options?.routes?.count { it.verdict == OptionSuperset.Feasible } ?: 0
+        /* The route stays a superset: every feasible branch is exported and the
+         * home picker chooses at run time. The anchor is not deferrable — the
+         * document schema carries one shared block — so the plan step below
+         * runs for a multi-route document too. Skipping it left multi-anchor
+         * images with the extractor's first pick and made a conditioned anchor
+         * impossible to choose. */
         if (feasibleRoutes > 1) {
             appendLog(
                 "result: route superset ($feasibleRoutes routes); " +
                     "the home picker chooses at run time",
             )
-            continueParsed(result, document)
-            return
         }
         /* Page-free options first, per the operator rule: one safe option is
          * taken automatically, several are offered without a page row, and
-         * page is offered only when no safe option exists. */
-        val plans = options?.let { superset ->
-            val route = result.route
-                ?: superset.routes.firstOrNull { it.verdict == OptionSuperset.Feasible }?.route
-            route?.let { superset.plansFor(it) }
-        }
+         * page is offered only when no safe option exists. The plans are
+         * route-independent, so the step reads a route that can use an anchor
+         * regardless of which route the report named first. */
+        val plans = options?.anchorPlans()
         if (options != null && plans != null) {
             when (val decision = plans.decision()) {
                 is OptionDecision.Auto -> {
-                    val cut = options.cut(
-                        plans.route,
-                        decision.plan,
-                        options.device,
-                    )
-                    if (cut != null) {
-                        appendLog("option: ${decision.plan.label} (auto)")
-                        continueParsed(result, cut)
-                        return
-                    }
+                    /* The extractor already wrote this plan into the document;
+                     * export its own text so every route branch survives. */
+                    appendLog("option: ${decision.plan.label} (auto)")
+                    continueParsed(result, document)
+                    return
                 }
                 is OptionDecision.Offer -> {
                     showPlanDialog(result, plans, decision)
@@ -2832,9 +3133,7 @@ class GhostlockViewModel(
         if (!result.hasAnchor) return false
         parseStep = ParseStep.Lock(result)
         val options = result.options
-        val route = result.route
-            ?: options?.routes?.firstOrNull { it.verdict == OptionSuperset.Feasible }?.route
-        val anchorOnly = route?.let { options?.plansFor(it)?.anchorOnly }
+        val anchorOnly = options?.anchorPlans()?.anchorOnly
         val anchorSafety = anchorOnly?.let {
             RegionSafety.classify(it.anchorName, it.scratchSource, Build.MANUFACTURER)
         }
@@ -3030,6 +3329,12 @@ class GhostlockViewModel(
     private fun dismissDialog() {
         managerPickerOpen = false
         mutableState.update { it.copy(overlay = it.overlay.copy(dialog = null)) }
+        /* One overlay at a time: the startup app-list rationale deferred behind
+         * the notification rationale (or any other dialog) is offered now. */
+        if (pendingAppListPrompt) {
+            pendingAppListPrompt = false
+            maybeAskAppListPermission()
+        }
     }
 
     private fun appendLog(line: String) {

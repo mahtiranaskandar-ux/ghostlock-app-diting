@@ -9,8 +9,6 @@ data class KernelSnapshot(
     val kernelRelease: String,
     val socName: String = "",
     val safeModeEnabled: Boolean,
-    /** Skip the pre-attack KernelSU check and run the exploit as a test. */
-    val forceAttackTest: Boolean = false,
     /** Clear the vendor vr.ko task tags before W2; Auto follows the probe/version recommendation. */
     val vrKoTagClear: VrKoMode = VrKoMode.AUTO,
     /** Block the vr.ko SELinux 0/1 enforce write; Auto targets the 5.10.198 class only. */
@@ -231,6 +229,20 @@ data class AnchorGeometry(
     val image: Long,
     val bytes: Long? = null,
     val stride: Long? = null,
+)
+
+/**
+ * The lock/W1 facts parsed from the current document for one picker open or
+ * one render. Capability is a property of the document, not app state: it is
+ * parsed on demand and never persisted. The only state is the user's choice
+ * (a per-release preference), carried here as [choice] for convenience.
+ */
+data class LockState(
+    val anchorPresent: Boolean,
+    val scratchPresent: Boolean,
+    /** The remembered choice, valid for an anchor-capable route; null when the
+     *  route cannot use an anchor (tcp_zerocopy) or no placement exists. */
+    val choice: String?,
 )
 
 /**
