@@ -445,6 +445,117 @@ class ProfileResolverTest {
         assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(kdp))
     }
 
+    private fun umhBlock(withDelivery: Boolean): ValueMap = valueMapOf(
+        "text_base_delta" to 0L,
+        "exec_work" to 1L,
+        "work_func" to 24L,
+        "subprocess_info" to valueMapOf(
+            "work" to 0L, "complete" to 48L, "path" to 56L, "argv" to 64L,
+            "envp" to 72L, "wait" to 80L, "init" to 88L, "cleanup" to 96L,
+            "data" to 104L,
+        ),
+        "completion" to valueMapOf("done" to 0L, "wait" to 8L, "task_list" to 16L),
+        "carrier" to valueMapOf(
+            "misc_list" to 1L, "uinput_misc" to 2L, "simple_attr_write" to 3L,
+            "simple_attr_read" to 4L, "debugfs_u64_set" to 5L,
+            "debugfs_u64_get" to 6L, "default_llseek" to 7L,
+            "miscdevice_minor" to 0L, "miscdevice_fops" to 16L,
+            "miscdevice_list" to 24L, "simple_attr_set" to 8L,
+            "simple_attr_data" to 64L, "simple_attr_fmt" to 72L,
+            "simple_attr_mutex" to 80L, "fops_owner" to 0L,
+            "fops_llseek" to 8L, "fops_read" to 16L, "fops_write" to 24L,
+        ),
+        "delivery" to if (withDelivery) {
+            valueMapOf("entry_data" to 1L, "value" to 2L)
+        } else {
+            null
+        },
+    )
+
+    private fun ValueMap.withUmh(block: ValueMap): ValueMap = apply {
+        (this["ghostlock"] as ValueMap)["umh"] = block
+    }
+
+    private fun ValueMap.withCarrierNodes(vararg paths: String): ValueMap = apply {
+        val devices = this["devices"] as ValueMap
+        val entry = devices["duchamp"] as ValueMap
+        entry["umh_carrier_nodes"] = paths.toList()
+    }
+
+    @Test
+    fun `a kdp document with the complete stage offers both deliveries`() {
+        val complete = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            withUmh(umhBlock(withDelivery = true))
+            withCarrierNodes("/dev/metis", "/dev/migt")
+        }
+        assertTrue(errorsOf(complete).isEmpty())
+        assertTrue(ProfileResolver.umhStageComplete(complete))
+        assertEquals(
+            listOf("/dev/metis", "/dev/migt"),
+            ProfileResolver.carrierNodes(complete),
+        )
+        assertEquals(
+            listOf("dirtyfrag", "ghostlock"),
+            ProfileResolver.pipelineOrder(complete),
+        )
+        /* No carrier pair, no UMH: the stage cannot run without the pair the
+         * user selects on the device. */
+        val noPair = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            withUmh(umhBlock(withDelivery = true))
+        }
+        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(noPair))
+        /* DirtyFrag is a preference, not a gate: with the pair and an
+         * infeasible DirtyFrag the order is GhostLock alone. */
+        val ghostlockOnly = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["dirtyfrag"] = "infeasible"
+            withUmh(umhBlock(withDelivery = true))
+            withCarrierNodes("/dev/metis", "/dev/migt")
+        }
+        assertEquals(
+            listOf("ghostlock"),
+            ProfileResolver.pipelineOrder(ghostlockOnly),
+        )
+        /* Neither feasible: nothing. */
+        val none = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["dirtyfrag"] = "infeasible"
+            withUmh(umhBlock(withDelivery = true))
+        }
+        assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(none))
+        /* The delivery probe is mandatory inside the umh block: a hollow
+         * stage keeps the KDP refusal even with a pair. */
+        val hollow = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            withUmh(umhBlock(withDelivery = false))
+            withCarrierNodes("/dev/metis", "/dev/migt")
+        }
+        assertFalse(ProfileResolver.umhStageComplete(hollow))
+        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(hollow))
+    }
+
+    @Test
+    fun `the carrier pair is two absolute paths and needs the umh block`() {
+        val one = document().apply {
+            withUmh(umhBlock(withDelivery = true))
+            withCarrierNodes("/dev/metis")
+        }
+        assertTrue(errorsOf(one).any { it.toString().contains("exactly two node paths") })
+        val relative = document().apply {
+            withUmh(umhBlock(withDelivery = true))
+            withCarrierNodes("dev/metis", "/dev/migt")
+        }
+        assertTrue(errorsOf(relative).any {
+            it.toString().contains("not an absolute node path")
+        })
+        val noUmh = document().apply { withCarrierNodes("/dev/metis", "/dev/migt") }
+        assertTrue(errorsOf(noUmh).any { it.toString().contains("requires the umh block") })
+    }
+
     @Test
     fun `the anchor scratch must leave the collateral window inside the anchor`() {
         fun withScratch(scratch: String) = document().apply {

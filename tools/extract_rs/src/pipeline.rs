@@ -65,6 +65,19 @@ pub enum SendPath {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PipelineFacts {
     pub kdp: Option<bool>,
+    /// The KDP-safe UMH stage's facts derived completely (including the
+    /// delivery probe). On a KDP image this is what makes the full chain
+    /// feasible without a forged credential; a hollow or absent stage keeps
+    /// the credential verdict (docs/analysis/kdp-delivery-oracle-plan.md §5.4).
+    #[serde(default)]
+    pub kdp_stage: bool,
+    /// The device's carrier-node pair is stated in the document
+    /// (`devices.<id>.umh_carrier_nodes`). This is a device fact, not an image
+    /// fact: image-only extraction never has one, so the UMH pipeline is
+    /// unavailable in such a profile — no carrier, no UMH. The app supplies
+    /// the pair on the device after the user's selection.
+    #[serde(default)]
+    pub umh_carrier: bool,
     /// The effective ESP fix verdict: the guard and the send marking together.
     pub esp_fix: EspFix,
     /// The `!skb_has_shared_frag()` guard in `esp_input`/`esp6_input`.
@@ -131,6 +144,8 @@ pub fn measure(
     };
     PipelineFacts {
         kdp: kdp(config, symbols),
+        kdp_stage: false,
+        umh_carrier: false,
         esp_fix: effective_esp_fix(esp_guard, send_marking),
         esp_guard,
         send_marking,
@@ -157,6 +172,14 @@ pub fn verdicts_with_primitive(
     routes: &[RouteVerdict],
     primitive_refusal: Option<&str>,
 ) -> Vec<PipelineOption> {
+    /* W1 is a zero write delivered by whichever middleware route the profile
+     * names; the DirtyFrag stage itself never touches the futex route. Naming
+     * a single route here suppressed the pipeline on the sigreturn-only and
+     * multicast-only images, where W1 has been delivered on device. */
+    let w1_routes: Vec<&RouteVerdict> = routes
+        .iter()
+        .filter(|route| route.verdict == Feasibility::Feasible)
+        .collect();
     let ghostlock = match primitive_refusal {
         Some(reason) => PipelineOption::of(
             "ghostlock",
@@ -167,11 +190,33 @@ pub fn verdicts_with_primitive(
             Some(false) => {
                 PipelineOption::of("ghostlock", Feasibility::Feasible, "KDP is not enabled")
             }
-            Some(true) => PipelineOption::of(
-                "ghostlock",
-                Feasibility::Infeasible,
-                "KDP is enabled; the forged credential is rejected at the next LSM hook",
-            ),
+            Some(true) => {
+                if !facts.kdp_stage {
+                    PipelineOption::of(
+                        "ghostlock",
+                        Feasibility::Infeasible,
+                        "KDP is enabled; the forged credential is rejected at the next LSM hook",
+                    )
+                } else if !facts.umh_carrier {
+                    PipelineOption::of(
+                        "ghostlock",
+                        Feasibility::Infeasible,
+                        "KDP is enabled; the KDP-safe UMH stage derives, but no carrier-node pair is stated (a device fact: select nodes on the device)",
+                    )
+                } else if w1_routes.is_empty() {
+                    PipelineOption::of(
+                        "ghostlock",
+                        Feasibility::Infeasible,
+                        "KDP-safe UMH stage derives, but no route delivers W1",
+                    )
+                } else {
+                    PipelineOption::of(
+                        "ghostlock",
+                        Feasibility::Feasible,
+                        "KDP is enabled; the KDP-safe UMH stage runs the kernel's own helper with init_cred (no forged credential) and carries the device's carrier pair",
+                    )
+                }
+            }
             None => PipelineOption::of(
                 "ghostlock",
                 Feasibility::Unknown,
@@ -179,14 +224,6 @@ pub fn verdicts_with_primitive(
             ),
         },
     };
-    /* W1 is a zero write delivered by whichever middleware route the profile
-     * names; the DirtyFrag stage itself never touches the futex route. Naming
-     * a single route here suppressed the pipeline on the sigreturn-only and
-     * multicast-only images, where W1 has been delivered on device. */
-    let w1_routes: Vec<&RouteVerdict> = routes
-        .iter()
-        .filter(|route| route.verdict == Feasibility::Feasible)
-        .collect();
     let dirtyfrag = if primitive_refusal.is_some() {
         PipelineOption::of(
             "dirtyfrag",
@@ -499,6 +536,8 @@ mod tests {
         };
         PipelineFacts {
             kdp,
+            kdp_stage: false,
+            umh_carrier: false,
             esp_fix,
             esp_guard,
             send_marking,
@@ -551,6 +590,46 @@ mod tests {
         assert_eq!(verdicts[0].verdict, "infeasible");
         assert_eq!(verdicts[1].pipeline, "dirtyfrag");
         assert_eq!(verdicts[1].verdict, "feasible");
+    }
+
+    #[test]
+    fn the_kdp_stage_makes_the_full_chain_feasible() {
+        /* The delivery probe's block derives (docs/analysis/
+         * kdp-delivery-oracle-plan.md): the full chain runs the kernel's own
+         * helper with init_cred, so KDP no longer cuts it, and a profile can
+         * carry both deliveries (the superset rule). */
+        let routes = vec![route("select_stack", Feasibility::Feasible)];
+        let mut facts = facts(Some(true), EspFix::Absent, SendPath::SkbSpliceFromIter);
+        facts.kdp_stage = true;
+        facts.umh_carrier = true;
+        let verdicts = verdicts(&facts, &routes);
+        assert_eq!(verdicts[0].pipeline, "ghostlock");
+        assert_eq!(verdicts[0].verdict, "feasible");
+        assert!(verdicts[0].reason.contains("UMH"));
+        assert_eq!(verdicts[1].pipeline, "dirtyfrag");
+        assert_eq!(verdicts[1].verdict, "feasible");
+        assert_eq!(default_order(&verdicts), vec!["dirtyfrag", "ghostlock"]);
+
+        /* No carrier, no UMH: the pair is a device fact, so an image-only
+         * profile never offers the stage. */
+        let mut no_pair = facts.clone();
+        no_pair.umh_carrier = false;
+        let pairless = super::verdicts(&no_pair, &routes);
+        assert_eq!(pairless[0].pipeline, "ghostlock");
+        assert_eq!(pairless[0].verdict, "infeasible");
+        assert!(pairless[0].reason.contains("carrier-node pair"));
+        assert_eq!(default_order(&pairless), vec!["dirtyfrag"]);
+    }
+
+    #[test]
+    fn the_kdp_stage_needs_a_route() {
+        let mut facts = facts(Some(true), EspFix::Absent, SendPath::IpAppendPage);
+        facts.kdp_stage = true;
+        facts.umh_carrier = true;
+        let verdicts = verdicts(&facts, &[]);
+        assert_eq!(verdicts[0].pipeline, "ghostlock");
+        assert_eq!(verdicts[0].verdict, "infeasible");
+        assert!(verdicts[0].reason.contains("no route"));
     }
 
     #[test]

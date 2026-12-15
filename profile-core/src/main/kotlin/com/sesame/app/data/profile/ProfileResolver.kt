@@ -30,6 +30,12 @@ object ProfileResolver {
 
     val TopKeys = setOf("schema_version", "release", "devices", "kernel", "ghostlock", "timer")
 
+    /* `umh` is the KDP-safe stage's fact block. It is GhostLock-stage state,
+     * so it lives inside `ghostlock` (2026-12-13), not at the document's top
+     * level; documents without it are unchanged, and the timer parser never
+     * descends into the ghostlock block. */
+    private val OptionalGhostlockKeys = setOf("umh")
+
     private val SymbolKeys = listOf(
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
         "selinux_state", "selinux_blob_sizes", "security_hook_heads",
@@ -195,18 +201,55 @@ object ProfileResolver {
                 errors += ConfigError("devices.$name", "not an object")
                 continue
             }
-            checkKeys(entry, listOf("phys"), "devices.$name", errors)
-            val phys = entry["phys"] ?: continue
-            val body = phys as? Map<*, *> ?: run {
-                errors += ConfigError("devices.$name.phys", "not an object")
-                continue
+            checkKeys(entry, listOf("phys", "umh_carrier_nodes"), "devices.$name", errors)
+            val phys = entry["phys"]
+            if (phys != null) {
+                val body = phys as? Map<*, *> ?: run {
+                    errors += ConfigError("devices.$name.phys", "not an object")
+                    continue
+                }
+                checkKeys(body, listOf("load", "offset"), "devices.$name.phys", errors)
+                for (key in listOf("load", "offset")) {
+                    if (!body.containsKey(key)) {
+                        errors += ConfigError("devices.$name.phys.$key", "missing")
+                    } else if (body[key] != null && unsigned(body[key]) == null) {
+                        errors += ConfigError("devices.$name.phys.$key", "not an address")
+                    }
+                }
             }
-            checkKeys(body, listOf("load", "offset"), "devices.$name.phys", errors)
-            for (key in listOf("load", "offset")) {
-                if (!body.containsKey(key)) {
-                    errors += ConfigError("devices.$name.phys.$key", "missing")
-                } else if (body[key] != null && unsigned(body[key]) == null) {
-                    errors += ConfigError("devices.$name.phys.$key", "not an address")
+            /* The per-device carrier pair: two absolute node paths, meaningful
+             * only for a document that states the umh stage. The engine
+             * validates the pair against live facts and fails closed. */
+            val nodes = entry["umh_carrier_nodes"]
+            if (nodes != null) {
+                val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh")
+                if (umh == null) {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes",
+                        "requires the umh block",
+                    )
+                }
+                val list = nodes as? List<*> ?: run {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes", "not a list",
+                    )
+                    continue
+                }
+                if (list.size != 2) {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes",
+                        "exactly two node paths",
+                    )
+                }
+                for (item in list) {
+                    val path = item as? String
+                    if (path == null || !path.startsWith("/")) {
+                        errors += ConfigError(
+                            "devices.$name.umh_carrier_nodes",
+                            "not an absolute node path",
+                        )
+                        break
+                    }
                 }
             }
         }
@@ -393,9 +436,13 @@ object ProfileResolver {
         release: String?,
         errors: MutableList<ConfigError>,
     ) {
-        checkKeys(ghostlock, GhostlockKeys, GhostlockKey, errors)
+        checkKeys(ghostlock, GhostlockKeys + OptionalGhostlockKeys, GhostlockKey, errors)
         for (key in GhostlockKeys) {
             if (!ghostlock.containsKey(key)) errors += ConfigError("ghostlock.$key", "missing")
+        }
+        val umh = ghostlock["umh"]
+        if (umh != null && umh !is Map<*, *>) {
+            errors += ConfigError("ghostlock.umh", "not an object")
         }
         val syscall = ghostlock["syscall"]
         if (syscall != null && (syscall !is String || syscall !in Syscalls)) {
@@ -819,9 +866,66 @@ object ProfileResolver {
         if (ghostlock == null) return if (timer != null) listOf("timer") else emptyList()
         if (ghostlock["module"] is Map<*, *>) return listOf("module")
         val kdp = kernel?.get("kdp") == true
-        if (kdp) return listOf("dirtyfrag")
+        /* On a KDP image the full chain is the KDP-safe UMH stage: it runs the
+         * kernel's own helper with init_cred, so it is viable when the stage's
+         * facts (including the delivery probe) are complete. A KDP document
+         * with a hollow stage keeps today's DirtyFrag-only refusal, and a
+         * complete one offers both deliveries (the superset rule). */
+        if (kdp) {
+            /* No carrier, no UMH: the stage needs the device's
+             * umh_carrier_nodes pair (validated by the engine at run time).
+             * DirtyFrag is a preference when feasible, not a hard gate, so a
+             * complete stage with the pair and an infeasible DirtyFrag yields
+             * a ghostlock-only order. */
+            val dirty = kernel?.get("dirtyfrag") == "feasible"
+            val umhAvailable = umhStageComplete(document) &&
+                carrierNodes(document).size == 2
+            val order = mutableListOf<String>()
+            if (dirty) order.add("dirtyfrag")
+            if (umhAvailable) order.add("ghostlock")
+            return order
+        }
         val verdict = kernel?.get("dirtyfrag") as? String
         return if (verdict == "feasible") listOf("dirtyfrag", "ghostlock") else listOf("ghostlock")
+    }
+
+    /** The resolved device's carrier pair (`devices.<id>.umh_carrier_nodes`), or empty. */
+    fun carrierNodes(document: Map<String, Any?>): List<String> {
+        val devices = document["devices"] as? Map<*, *> ?: return emptyList()
+        val entry = devices.values.firstOrNull() as? Map<*, *> ?: return emptyList()
+        val raw = entry["umh_carrier_nodes"] as? List<*> ?: return emptyList()
+        return raw.mapNotNull { it as? String }
+    }
+
+    /**
+     * The native `has_umh()` mirror: the KDP-safe stage is armed only when its
+     * core facts, the carrier and the delivery probe are all present. The
+     * delivery block is mandatory inside a umh document
+     * (docs/analysis/kdp-delivery-oracle-plan.md §5.3); a document without
+     * `umh` is unaffected.
+     */
+    fun umhStageComplete(document: Map<String, Any?>): Boolean {
+        val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh") as? Map<*, *>
+            ?: return false
+        val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
+        val comp = umh["completion"] as? Map<*, *> ?: return false
+        val carrier = umh["carrier"] as? Map<*, *> ?: return false
+        val delivery = umh["delivery"] as? Map<*, *> ?: return false
+        fun has(map: Map<*, *>, key: String) = map[key] != null
+        return has(umh, "text_base_delta") && has(umh, "exec_work") &&
+            has(umh, "work_func") &&
+            listOf("complete", "path", "argv", "envp", "wait", "init", "cleanup")
+                .all { has(sub, it) } &&
+            listOf("done", "wait", "task_list").all { has(comp, it) } &&
+            listOf(
+                "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
+                "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
+                "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
+                "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
+                "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
+                "fops_write",
+            ).all { has(carrier, it) } &&
+            listOf("entry_data", "value").all { has(delivery, it) }
     }
 
     /** True when the chain needs W1 (module and timer do not). */

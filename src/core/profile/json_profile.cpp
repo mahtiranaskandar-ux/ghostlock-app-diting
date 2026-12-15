@@ -144,6 +144,39 @@ namespace ghostlock::json_profile {
             return true;
         }
 
+        bool opt_i64(const gl_json_value *object, const char *key, const char *path,
+                     std::optional<int64_t> &out, ctx &c) {
+            const gl_json_value *v = member(object, key);
+            long long value = 0;
+
+            if (null_or_absent(v)) return true;
+            if (gl_json_i64(v, &value) != 0) {
+                return fail(c, "profile: %s.%s is not an integer", path, key);
+            }
+            out = static_cast<int64_t>(value);
+            return true;
+        }
+
+        bool opt_bool(const gl_json_value *object, const char *key,
+                      const char *path, std::optional<uint8_t> &out, ctx &c) {
+            const gl_json_value *v = member(object, key);
+            int value = 0;
+
+            if (null_or_absent(v)) return true;
+            if (gl_json_bool(v, &value) != 0) {
+                /* HOCON-authored profiles write flags as 0/1; the extractor's
+                 * document writes JSON booleans. Accept both shapes. */
+                unsigned long long number = 0;
+
+                if (gl_json_u64(v, &number) != 0 || number > 1) {
+                    return fail(c, "profile: %s.%s is not a boolean", path, key);
+                }
+                value = static_cast<int>(number);
+            }
+            out = value != 0 ? uint8_t{1} : uint8_t{0};
+            return true;
+        }
+
         struct word {
             const char *token;
             uint8_t value;
@@ -246,10 +279,45 @@ namespace ghostlock::json_profile {
         const char *const kRtMutexKeys[] = {"size"};
         const char *const kSelinuxKeys[] = {"enforcing", "initialized"};
         const char *const kHeapKeys[] = {"stride", "collisions"};
-        const char *const kDeviceKeys[] = {"phys"};
+        const char *const kUmhKeys[] = {
+            "text_base_delta", "exec_work",        "work_func",
+            "subprocess_info", "completion",       "slide",
+            "host",            "carrier",          "delivery",
+        };
+        const char *const kUmhDeliveryKeys[] = {"entry_data", "value"};
+        const char *const kUmhSubKeys[] = {
+            "work", "complete", "path", "argv", "envp", "wait", "init",
+            "cleanup", "data",
+        };
+        const char *const kUmhCompKeys[] = {"done", "wait", "task_list"};
+        const char *const kUmhSlideKeys[] = {
+            "getpid", "el0_svc_common", "syscall_trace_enter", "invoke_syscall",
+            "do_el0_svc", "el0t_64_sync_handler",
+        };
+        const char *const kUmhHostKeys[] = {"symbol", "restorable", "original"};
+        const char *const kUmhOriginalKeys[] = {
+            "func", "complete", "path", "argv", "envp", "wait", "init",
+            "cleanup",
+        };
+        const char *const kUmhHostNames[] = {
+            "key_gc", "binder", "netstamp", "bio_dirty",
+        };
+        const char *const kUmhCarrierKeys[] = {
+            "misc_list",        "uinput_misc",      "simple_attr_write",
+            "simple_attr_read", "debugfs_u64_set",  "debugfs_u64_get",
+            "default_llseek",   "miscdevice_minor", "miscdevice_fops",
+            "miscdevice_list",  "simple_attr_set",  "simple_attr_data",
+            "simple_attr_fmt",  "simple_attr_mutex", "fops_owner",
+            "fops_llseek",      "fops_read",        "fops_write",
+        };
+        const char *const kDeviceKeys[] = {"phys", "umh_carrier_nodes"};
         const char *const kPhysKeys[] = {"load", "offset"};
         const char *const kGhostlockKeys[] = {
             "syscall", "carrier", "anchor", "syscalls", "module", "execution",
+            /* KDP-safe stage facts (2026-12-13: GhostLock-stage state, so it
+             * lives inside ghostlock). Optional and fail-closed: the engine
+             * arms the stage only when every core fact is present. */
+            "umh",
         };
         const char *const kAnchorKeys[] = {
             "image", "bytes", "stride", "scratch",
@@ -627,15 +695,47 @@ namespace ghostlock::json_profile {
             if (!want_object(device, "devices.<id>", c)) return false;
             if (!keys_of(device, kDeviceKeys, "devices.<id>", c)) return false;
             const gl_json_value *phys = member(device, "phys");
-            if (null_or_absent(phys)) return true;
-            if (!want_object(phys, "devices.<id>.phys", c)) return false;
-            if (!keys_of(phys, kPhysKeys, "devices.<id>.phys", c)) return false;
-            if (!opt_u64(phys, "load", "devices.<id>.phys",
-                         out->misc.kernel_phys_load, c)) {
-                return false;
+            if (!null_or_absent(phys)) {
+                if (!want_object(phys, "devices.<id>.phys", c)) return false;
+                if (!keys_of(phys, kPhysKeys, "devices.<id>.phys", c)) return false;
+                if (!opt_u64(phys, "load", "devices.<id>.phys",
+                             out->misc.kernel_phys_load, c)) {
+                    return false;
+                }
+                if (!opt_u64(phys, "offset", "devices.<id>.phys",
+                             out->misc.kernel_phys_offset, c)) {
+                    return false;
+                }
             }
-            return opt_u64(phys, "offset", "devices.<id>.phys",
-                           out->misc.kernel_phys_offset, c);
+            /* The user's carrier pair for this device: exactly two absolute
+             * node paths. The stage validates them at run time (major 10,
+             * openable, distinct minors) and fails closed; this parser only
+             * enforces the shape. */
+            const gl_json_value *nodes = member(device, "umh_carrier_nodes");
+            if (null_or_absent(nodes)) return true;
+            if (nodes->type != GL_JSON_ARRAY) {
+                return fail(c, "devices.<id>.umh_carrier_nodes is not an array");
+            }
+            int32_t count = 0;
+            for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
+                if (m->value == nullptr || m->value->type != GL_JSON_STRING ||
+                    m->value->string == nullptr || m->value->string[0] != '/') {
+                    return fail(c,
+                                "devices.<id>.umh_carrier_nodes entries are not "
+                                "absolute node paths");
+                }
+                count++;
+            }
+            if (count != 2) {
+                return fail(c,
+                            "devices.<id>.umh_carrier_nodes must carry exactly "
+                            "two paths");
+            }
+            out->misc.umh_carrier_nodes.clear();
+            for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
+                out->misc.umh_carrier_nodes.emplace_back(m->value->string);
+            }
+            return true;
         }
 
         bool map_anchor(const gl_json_value *ghostlock,
@@ -980,6 +1080,210 @@ namespace ghostlock::json_profile {
             return true;
         }
 
+        bool map_umh_host(const gl_json_value *hosts, const char *name,
+                          const char *path, profile::UmhHostFacts &out,
+                          ctx &c) {
+            const gl_json_value *host = member(hosts, name);
+
+            if (null_or_absent(host)) return true;
+            if (!want_object(host, path, c)) return false;
+            if (!keys_of(host, kUmhHostKeys, path, c)) return false;
+            if (!opt_u64(host, "symbol", path, out.symbol, c) ||
+                !opt_bool(host, "restorable", path, out.restorable, c)) {
+                return false;
+            }
+
+            const gl_json_value *original = member(host, "original");
+            if (!null_or_absent(original)) {
+                const char *original_path = "ghostlock.umh.host.<name>.original";
+
+                if (!want_object(original, original_path, c)) return false;
+                if (!keys_of(original, kUmhOriginalKeys, original_path, c)) {
+                    return false;
+                }
+                struct {
+                    const char *key;
+                    std::optional<uint64_t> *slot;
+                } const table[] = {
+                    {"func", &out.func},         {"complete", &out.complete},
+                    {"path", &out.path},         {"argv", &out.argv},
+                    {"envp", &out.envp},         {"wait", &out.wait},
+                    {"init", &out.init},         {"cleanup", &out.cleanup},
+                };
+                for (const auto &entry: table) {
+                    if (!opt_u64(original, entry.key, original_path,
+                                 *entry.slot, c)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /* The KDP-safe stage facts. Every member is optional and the engine's
+         * `has_umh()` gate decides whether the set is complete; a partial
+         * block therefore fails closed at the backend, not here. */
+        bool map_umh(const gl_json_value *root, profile::kernel_offsets *out,
+                     ctx &c) {
+            const gl_json_value *umh = member(root, "umh");
+
+            if (null_or_absent(umh)) return true;
+            if (!want_object(umh, "ghostlock.umh", c)) return false;
+            if (!keys_of(umh, kUmhKeys, "ghostlock.umh", c)) return false;
+            profile::UmhFacts &u = out->umh;
+
+            if (!opt_i64(umh, "text_base_delta", "ghostlock.umh", u.text_base_delta, c) ||
+                !opt_u64(umh, "exec_work", "ghostlock.umh", u.exec_work, c) ||
+                !opt_u32(umh, "work_func", "ghostlock.umh", u.work_func, c)) {
+                return false;
+            }
+
+            const gl_json_value *sub = member(umh, "subprocess_info");
+            if (!null_or_absent(sub)) {
+                if (!want_object(sub, "ghostlock.umh.subprocess_info", c)) return false;
+                if (!keys_of(sub, kUmhSubKeys, "ghostlock.umh.subprocess_info", c)) {
+                    return false;
+                }
+                struct {
+                    const char *key;
+                    std::optional<uint32_t> *slot;
+                } const table[] = {
+                    {"work", &u.sub_work},       {"complete", &u.sub_complete},
+                    {"path", &u.sub_path},       {"argv", &u.sub_argv},
+                    {"envp", &u.sub_envp},       {"wait", &u.sub_wait},
+                    {"init", &u.sub_init},       {"cleanup", &u.sub_cleanup},
+                    {"data", &u.sub_data},
+                };
+                for (const auto &entry: table) {
+                    if (!opt_u32(sub, entry.key, "ghostlock.umh.subprocess_info",
+                                 *entry.slot, c)) {
+                        return false;
+                    }
+                }
+            }
+
+            const gl_json_value *comp = member(umh, "completion");
+            if (!null_or_absent(comp)) {
+                if (!want_object(comp, "ghostlock.umh.completion", c)) return false;
+                if (!keys_of(comp, kUmhCompKeys, "ghostlock.umh.completion", c)) {
+                    return false;
+                }
+                if (!opt_u32(comp, "done", "ghostlock.umh.completion", u.comp_done, c) ||
+                    !opt_u32(comp, "wait", "ghostlock.umh.completion", u.comp_wait, c) ||
+                    !opt_u32(comp, "task_list", "ghostlock.umh.completion",
+                             u.comp_task_list, c)) {
+                    return false;
+                }
+            }
+
+            const gl_json_value *slide = member(umh, "slide");
+            if (!null_or_absent(slide)) {
+                if (!want_object(slide, "ghostlock.umh.slide", c)) return false;
+                if (!keys_of(slide, kUmhSlideKeys, "ghostlock.umh.slide", c)) {
+                    return false;
+                }
+                struct {
+                    const char *key;
+                    std::optional<uint64_t> *slot;
+                } const table[] = {
+                    {"getpid", &u.slide.getpid},
+                    {"el0_svc_common", &u.slide.el0_svc_common},
+                    {"syscall_trace_enter", &u.slide.syscall_trace_enter},
+                    {"invoke_syscall", &u.slide.invoke_syscall},
+                    {"do_el0_svc", &u.slide.do_el0_svc},
+                    {"el0t_64_sync_handler", &u.slide.el0t_64_sync_handler},
+                };
+                for (const auto &entry: table) {
+                    if (!opt_u64(slide, entry.key, "ghostlock.umh.slide", *entry.slot, c)) {
+                        return false;
+                    }
+                }
+            }
+
+            const gl_json_value *hosts = member(umh, "host");
+            if (!null_or_absent(hosts)) {
+                if (!want_object(hosts, "ghostlock.umh.host", c)) return false;
+                if (!keys_of(hosts, kUmhHostNames, "ghostlock.umh.host", c)) return false;
+                if (!map_umh_host(hosts, "key_gc", "ghostlock.umh.host.key_gc", u.key_gc,
+                                  c) ||
+                    !map_umh_host(hosts, "binder", "ghostlock.umh.host.binder", u.binder,
+                                  c) ||
+                    !map_umh_host(hosts, "netstamp", "ghostlock.umh.host.netstamp",
+                                  u.netstamp, c) ||
+                    !map_umh_host(hosts, "bio_dirty", "ghostlock.umh.host.bio_dirty",
+                                  u.bio_dirty, c)) {
+                    return false;
+                }
+            }
+
+            const gl_json_value *carrier = member(umh, "carrier");
+            if (!null_or_absent(carrier)) {
+                if (!want_object(carrier, "ghostlock.umh.carrier", c)) return false;
+                if (!keys_of(carrier, kUmhCarrierKeys, "ghostlock.umh.carrier", c)) {
+                    return false;
+                }
+                profile::UmhCarrierFacts &f = u.carrier;
+                struct {
+                    const char *key;
+                    std::optional<uint64_t> *slot;
+                } const symbols[] = {
+                    {"misc_list", &f.misc_list},
+                    {"uinput_misc", &f.uinput_misc},
+                    {"simple_attr_write", &f.simple_attr_write},
+                    {"simple_attr_read", &f.simple_attr_read},
+                    {"debugfs_u64_set", &f.debugfs_u64_set},
+                    {"debugfs_u64_get", &f.debugfs_u64_get},
+                    {"default_llseek", &f.default_llseek},
+                };
+                for (const auto &entry: symbols) {
+                    if (!opt_u64(carrier, entry.key, "ghostlock.umh.carrier",
+                                 *entry.slot, c)) {
+                        return false;
+                    }
+                }
+                struct {
+                    const char *key;
+                    std::optional<uint32_t> *slot;
+                } const layouts[] = {
+                    {"miscdevice_minor", &f.miscdevice_minor},
+                    {"miscdevice_fops", &f.miscdevice_fops},
+                    {"miscdevice_list", &f.miscdevice_list},
+                    {"simple_attr_set", &f.simple_attr_set},
+                    {"simple_attr_data", &f.simple_attr_data},
+                    {"simple_attr_fmt", &f.simple_attr_fmt},
+                    {"simple_attr_mutex", &f.simple_attr_mutex},
+                    {"fops_owner", &f.fops_owner},
+                    {"fops_llseek", &f.fops_llseek},
+                    {"fops_read", &f.fops_read},
+                    {"fops_write", &f.fops_write},
+                };
+                for (const auto &entry: layouts) {
+                    if (!opt_u32(carrier, entry.key, "ghostlock.umh.carrier",
+                                 *entry.slot, c)) {
+                        return false;
+                    }
+                }
+            }
+
+            /* The delivery probe's channel: the stage refuses to insert
+             * without it (docs/analysis/kdp-delivery-oracle-plan.md), so a
+             * present-but-hollow block fails closed in has_umh(). */
+            const gl_json_value *delivery = member(umh, "delivery");
+            if (!null_or_absent(delivery)) {
+                if (!want_object(delivery, "ghostlock.umh.delivery", c)) return false;
+                if (!keys_of(delivery, kUmhDeliveryKeys, "ghostlock.umh.delivery", c)) {
+                    return false;
+                }
+                profile::UmhDeliveryFacts &f = u.delivery;
+                if (!opt_u64(delivery, "entry_data", "ghostlock.umh.delivery",
+                             f.entry_data, c) ||
+                    !opt_u64(delivery, "value", "ghostlock.umh.delivery", f.value, c)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool map_mode(const gl_json_value *root, profile::kernel_offsets *out,
                       ctx &c) {
             const gl_json_value *mode = member(root, "mode");
@@ -1109,6 +1413,8 @@ namespace ghostlock::json_profile {
             }
             if (!want_object(ghostlock, "ghostlock", c)) break;
             if (!keys_of(ghostlock, kGhostlockKeys, "ghostlock", c)) break;
+            /* The KDP-safe stage facts are GhostLock-stage state. */
+            if (!map_umh(ghostlock, out, c)) break;
 
             uint8_t route = profile::kRouteAuto;
             if (!word_field(ghostlock, "syscall", "ghostlock", kSyscallWords,
