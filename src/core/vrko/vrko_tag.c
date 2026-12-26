@@ -5,17 +5,20 @@
 
 #include "vrko/vrko_tag.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 
-/* The legacy C++ build could override the tag-B byte with -DVR_TAG_B_OFF; keep
- * that override working now that this module owns the offset. */
-#ifndef VRKO_TAG_B_OFF
-#ifdef VR_TAG_B_OFF
-#define VRKO_TAG_B_OFF VR_TAG_B_OFF
-#else
-#define VRKO_TAG_B_OFF 0x2c
+/* Older libc headers may not carry the arm64 tagged-address prctls. */
+#ifndef PR_SET_TAGGED_ADDR_CTRL
+#define PR_SET_TAGGED_ADDR_CTRL 55
 #endif
+#ifndef PR_GET_TAGGED_ADDR_CTRL
+#define PR_GET_TAGGED_ADDR_CTRL 56
+#endif
+#ifndef PR_TAGGED_ADDR_ENABLE
+#define PR_TAGGED_ADDR_ENABLE (1UL << 0)
 #endif
 
 #ifndef VRKO_FLAGS_WORD_OFF
@@ -144,7 +147,6 @@ void vrko_plan(unsigned long long task, struct vrko_targets *t)
     if (t == NULL)
         return;
     t->flags_word = task + (unsigned long long)VRKO_FLAGS_WORD_OFF;
-    t->tag_b_word = (task + (unsigned long long)VRKO_TAG_B_OFF) & ~7ULL;
 }
 
 int vrko_clear(const struct vrko_targets *t,
@@ -155,7 +157,26 @@ int vrko_clear(const struct vrko_targets *t,
         return VRKO_CLEAR_FLAGS_FAILED;
     if (write_zero(ctx, t->flags_word, "VR: flags+tagA") != 0)
         return VRKO_CLEAR_FLAGS_FAILED;
-    if (write_zero(ctx, t->tag_b_word, "VR: tagB") != 0)
-        return VRKO_CLEAR_TAGB_FAILED;
     return VRKO_CLEAR_OK;
+}
+
+long vrko_tagged_addr_save(void)
+{
+    int saved_errno = errno;
+    long v = prctl(PR_GET_TAGGED_ADDR_CTRL, 0UL, 0UL, 0UL, 0UL);
+
+    errno = saved_errno;
+    if (v > 0 && (v & PR_TAGGED_ADDR_ENABLE) != 0)
+        return v;
+    return 0;
+}
+
+void vrko_tagged_addr_restore(long saved)
+{
+    int saved_errno = errno;
+
+    if (saved > 0 && (saved & PR_TAGGED_ADDR_ENABLE) != 0)
+        (void)prctl(PR_SET_TAGGED_ADDR_CTRL, (unsigned long)saved, 0UL, 0UL,
+                    0UL);
+    errno = saved_errno;
 }

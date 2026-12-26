@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::report::{ConfInputs, CONF_TASK_FIELDS};
 
@@ -21,6 +21,7 @@ pub enum Node {
     Int(i64),
     Str(String),
     Obj(Vec<(String, Node)>),
+    Array(Vec<Node>),
 }
 
 impl Serialize for Node {
@@ -36,6 +37,13 @@ impl Serialize for Node {
                     map.serialize_entry(key, value)?;
                 }
                 map.end()
+            }
+            Node::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
             }
         }
     }
@@ -90,7 +98,7 @@ impl Node {
             Value::Bool(value) => Node::Bool(*value),
             Value::Number(value) => value.as_i64().map(Node::Int).unwrap_or(Node::Null),
             Value::String(value) => Node::Str(value.clone()),
-            Value::Array(_) => Node::Null,
+            Value::Array(items) => Node::Array(items.iter().map(Node::from_json).collect()),
             Value::Object(map) => Node::Obj(
                 map.iter()
                     .map(|(key, value)| (key.clone(), Node::from_json(value)))
@@ -279,7 +287,7 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
     for (name, value) in &carrier.file_operations {
         carrier_entries.push((format!("fops_{name}"), Node::Int(*value as i64)));
     }
-    Node::Obj(vec![
+    let mut entries = vec![
         ("text_base_delta".to_string(), Node::Int(umh.text_base_delta)),
         ("exec_work".to_string(), number(umh.exec_work)),
         ("work_func".to_string(), Node::Int(umh.work_func as i64)),
@@ -295,6 +303,45 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
                 ("value".to_string(), number(umh.delivery.value)),
             ]),
         ),
+    ];
+    /* The KDP runtime-slide leak recipe (docs/analysis/phys-slide-oracle-plan.md).
+     * Absent on the non-KDP `--umh` lab shape, where the document stays
+     * byte-identical. */
+    if let Some(leak) = &umh.slide_leak {
+        entries.push((
+            "slide_leak".to_string(),
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str(leak.kind.name().to_string())),
+                ("offset".to_string(), number(leak.offset)),
+            ]),
+        ));
+    }
+    Node::Obj(entries)
+}
+
+/// The pipe R/W carrier block (`docs/analysis/pipe-rw-carrier-plan.md`).
+/// Emitted only when every fact derived; absence keeps the legacy carrier.
+fn pipe_node(pipe: &crate::pipe::PipeFacts) -> Node {
+    let number = |value: u64| Node::Int(value as i64);
+    Node::Obj(vec![
+        ("anon_pipe_buf_ops".to_string(), hex(pipe.anon_pipe_buf_ops)),
+        ("info_size".to_string(), number(pipe.info_size as u64)),
+        ("info_alloc".to_string(), number(pipe.info_alloc as u64)),
+        ("bufs".to_string(), number(pipe.bufs as u64)),
+        ("head".to_string(), number(pipe.head as u64)),
+        ("tail".to_string(), number(pipe.tail as u64)),
+        ("buffer_size".to_string(), number(pipe.buffer_size as u64)),
+        ("ring_bytes".to_string(), number(pipe.ring_bytes as u64)),
+        ("buffer_page".to_string(), number(pipe.buffer_page as u64)),
+        ("buffer_offset".to_string(), number(pipe.buffer_offset as u64)),
+        ("buffer_len".to_string(), number(pipe.buffer_len as u64)),
+        ("buffer_ops".to_string(), number(pipe.buffer_ops as u64)),
+        ("buffer_flags".to_string(), number(pipe.buffer_flags as u64)),
+        ("buffer_private".to_string(), number(pipe.buffer_private as u64)),
+        ("struct_page_size".to_string(), number(pipe.struct_page_size as u64)),
+        ("page_offset_base".to_string(), hex(pipe.page_offset_base)),
+        ("vmemmap_start".to_string(), hex(pipe.vmemmap_start)),
+        ("layout_source".to_string(), Node::Str(pipe.layout_source.to_string())),
     ])
 }
 
@@ -332,6 +379,14 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         "init_groups",
     ] {
         symbols.push((key, Node::Null));
+    }
+    /* Optional: needed only when the vivo hooks_defend guard is armed and
+     * kptr_restrict is 2, so omit it when the image lacks the symbol (older
+     * fixtures and profiles stay byte-identical). */
+    if let Some(Some(offset)) = facts.symbols.get("off_kptr_restrict") {
+        if *offset != 0 {
+            symbols.push(("kptr_restrict", hex(*offset)));
+        }
     }
 
     let mut task = Vec::new();
@@ -539,7 +594,7 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         "unknown"
     };
 
-    obj(vec![
+    let mut entries = vec![
         ("image_base", hex_or_null(facts.image_base)),
         ("symbols", obj(symbols)),
         (
@@ -561,7 +616,11 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         ),
         ("dirtyfrag", Node::Str(dirtyfrag.to_string())),
         ("kdp", Node::Bool(facts.kdp == Some(true))),
-    ])
+    ];
+    if let Some(pipe) = facts.pipe {
+        entries.push(("pipe", pipe_node(pipe)));
+    }
+    obj(entries)
 }
 
 fn ghostlock(input: &DocumentInput<'_>) -> Node {
@@ -728,5 +787,169 @@ fn render_entry(out: &mut String, key: &str, value: &Node, indent: usize) {
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!("{pad}{key} = \"{escaped}\"\n"));
         }
+        Node::Array(items) => {
+            out.push_str(&format!("{pad}{key} = {}\n", render_array(items)));
+        }
+    }
+}
+
+fn render_array(items: &[Node]) -> String {
+    let parts: Vec<String> = items.iter().map(render_inline).collect();
+    format!("[ {} ]", parts.join(", "))
+}
+
+fn render_inline(node: &Node) -> String {
+    match node {
+        Node::Null => "null".to_string(),
+        Node::Bool(value) => value.to_string(),
+        Node::Int(value) => value.to_string(),
+        Node::Str(value) => {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        }
+        Node::Obj(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{key} = {}", render_inline(value)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Node::Array(items) => render_array(items),
+    }
+}
+
+/// The image offset of the document's shared lock anchor (`ghostlock.anchor.image`),
+/// or `None` when the document carries no anchor (page mode / facts-only).
+pub fn anchor_image(node: &Node) -> Option<u64> {
+    let Node::Obj(entries) = node else {
+        return None;
+    };
+    let (_, ghostlock) = entries.iter().find(|(key, _)| key == "ghostlock")?;
+    let Node::Obj(ghostlock) = ghostlock else {
+        return None;
+    };
+    let (_, anchor) = ghostlock.iter().find(|(key, _)| key == "anchor")?;
+    let Node::Obj(anchor) = anchor else {
+        return None;
+    };
+    let (_, image) = anchor.iter().find(|(key, _)| key == "image")?;
+    match image {
+        Node::Str(text) => text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+        Node::Int(value) => Some(*value as u64),
+        _ => None,
+    }
+}
+
+/// Replace the document's shared lock anchor. `None` strips it (page mode,
+/// `ghostlock.anchor = null`); `Some` writes the extractor's anchor shape
+/// (`image`/`scratch` as hex strings, `bytes`/`stride` as numbers).
+pub fn set_anchor(node: &mut Node, anchor: Option<(u64, u64, u64, Option<u64>)>) {
+    let Node::Obj(entries) = node else {
+        return;
+    };
+    let Some((_, ghostlock)) = entries.iter_mut().find(|(key, _)| key == "ghostlock") else {
+        return;
+    };
+    let Node::Obj(ghostlock) = ghostlock else {
+        return;
+    };
+    let value = match anchor {
+        Some((image, bytes, stride, scratch)) => obj(vec![
+            ("image", hex(image)),
+            ("bytes", Node::Int(bytes as i64)),
+            ("stride", Node::Int(stride as i64)),
+            ("scratch", hex_or_null(scratch)),
+        ]),
+        None => Node::Null,
+    };
+    match ghostlock.iter_mut().find(|(key, _)| key == "anchor") {
+        Some((_, slot)) => *slot = value,
+        None => ghostlock.push(("anchor".to_string(), value)),
+    }
+}
+
+/// Write the measured slab stride into `kernel.heap.stride`.
+pub fn set_stride(node: &mut Node, stride: u64) {
+    let Node::Obj(entries) = node else {
+        return;
+    };
+    let Some((_, kernel)) = entries.iter_mut().find(|(key, _)| key == "kernel") else {
+        return;
+    };
+    let Node::Obj(kernel) = kernel else {
+        return;
+    };
+    match kernel.iter_mut().find(|(key, _)| key == "heap") {
+        Some((_, Node::Obj(heap))) => match heap.iter_mut().find(|(key, _)| key == "stride") {
+            Some((_, value)) => *value = Node::Int(stride as i64),
+            None => heap.insert(0, ("stride".to_string(), Node::Int(stride as i64))),
+        },
+        Some((_, slot)) => {
+            *slot = obj(vec![
+                ("stride", Node::Int(stride as i64)),
+                ("collisions", Node::Null),
+            ])
+        }
+        None => kernel.push((
+            "heap".to_string(),
+            obj(vec![
+                ("stride", Node::Int(stride as i64)),
+                ("collisions", Node::Null),
+            ]),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn sample() -> Node {
+        obj(vec![
+            (
+                "kernel",
+                obj(vec![(
+                    "heap",
+                    obj(vec![("stride", Node::Null), ("collisions", Node::Int(8))]),
+                )]),
+            ),
+            (
+                "ghostlock",
+                obj(vec![("anchor", Node::Null), ("syscall", Node::Str("select_stack".into()))]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn set_anchor_writes_the_profile_shape_and_reads_it_back() {
+        let mut node = sample();
+        assert_eq!(anchor_image(&node), None);
+        set_anchor(&mut node, Some((0x12_3450, 0x1000, 0x40, Some(0xabc0))));
+        assert_eq!(anchor_image(&node), Some(0x12_3450));
+        let hocon = render_hocon(&node);
+        assert!(hocon.contains("anchor {\n    image = \"0x123450\"\n    bytes = 4096\n    stride = 64\n    scratch = \"0xabc0\"\n  }"));
+        set_anchor(&mut node, None);
+        assert_eq!(anchor_image(&node), None);
+        assert!(render_hocon(&node).contains("anchor = null"));
+    }
+
+    #[test]
+    fn set_anchor_keeps_a_null_scratch() {
+        let mut node = sample();
+        set_anchor(&mut node, Some((0x1000, 0x40, 0x40, None)));
+        assert_eq!(anchor_image(&node), Some(0x1000));
+        assert!(render_hocon(&node).contains("scratch = null"));
+    }
+
+    #[test]
+    fn set_stride_replaces_the_null_and_keeps_collisions() {
+        let mut node = sample();
+        set_stride(&mut node, 960);
+        let hocon = render_hocon(&node);
+        assert!(hocon.contains("stride = 960"));
+        assert!(hocon.contains("collisions = 8"));
     }
 }

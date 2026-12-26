@@ -12,6 +12,7 @@
 #include <stddef.h>
 
 #include "kbuilds.h"
+#include "support/pipe_rw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +30,11 @@ struct cred_layout
     unsigned ucounts_offset; /* 0 = absent */
     unsigned group_info_offset;
     unsigned sid_offset; /* inside the SELinux blob; 0 = absent */
+    /* Byte offset of the SELinux cred blob inside cred->security
+     * (selinux_blob_sizes.lbs_cred). 0 = SELinux is the first cred-blob LSM
+     * (no Landlock ahead of it); nonzero when another cred-blob LSM (e.g.
+     * Landlock) owns the earlier bytes of the composite blob. */
+    unsigned security_blob;
 };
 
 /* Where the mm_page_alloc raw record carries gfp_flags: 0x14/4 on 5.10,
@@ -54,10 +60,40 @@ struct timer_profile
     /* kernel.symbols.sig_enforce resolved to image_base + offset; 0 = absent
      * (CONFIG_MODULE_SIG off, or the symbol lacked the 8-byte write gap). */
     unsigned long long sig_enforce;
+    /* kernel.symbols.kptr_restrict resolved to image_base + offset; 0 =
+     * absent (the vivo hooks_defend neutraliser can still run at
+     * kptr_restrict <= 1, but needs this when kptr_restrict is 2). */
+    unsigned long long kptr_restrict;
     /* selinux_state field bytes: enforcing 0 (5.4: 1), initialized 2
      * (6.6+: 1). Profile values override the release defaults. */
     unsigned selinux_enforcing_off;
     unsigned selinux_initialized_off;
+
+    /* The KDP-safe mode (docs/analysis/pipe-rw-carrier-plan.md). */
+    unsigned long long image_base; /* kernel.image_base */
+    int has_image_base;
+    unsigned long long scratch_image; /* ghostlock.anchor.scratch */
+    int has_scratch;
+    unsigned long long phys_load; /* devices.<id>.phys.load */
+    int has_phys_load;
+    unsigned long long phys_offset_doc; /* devices.<id>.phys.offset */
+    int has_phys_offset_doc;
+    struct pipe_rw_facts pipe;
+    int has_pipe;
+    struct
+    {
+        unsigned long long exec_work;
+        unsigned work_func;
+        unsigned sub_complete, sub_path, sub_argv, sub_envp, sub_wait,
+            sub_init, sub_cleanup;
+        unsigned comp_task_list;
+        unsigned long long host_symbol;
+        int host_kind; /* 1 binder, 2 key_gc */
+        unsigned char host_has[8];
+        unsigned long long host_original[8];
+        int present;
+    } umh;
+    int kdp;
 };
 
 #define TIMER_PROFILE_MAX_BYTES (1u << 20)

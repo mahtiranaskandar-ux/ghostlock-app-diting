@@ -317,6 +317,19 @@ data class ProfileConfig(
      * (`ghostlock.umh.exec_work`). Only then may a KDP profile run.
      */
     val umhStage: Boolean = false,
+    /**
+     * The resolved profile carries the KDP runtime-slide leak recipe
+     * (`ghostlock.umh.slide_leak`): the pre-W1 tracefs stage needs Shizuku and
+     * a permitted tracefs, checked by the run-start pre-flight.
+     */
+    val slideLeak: Boolean = false,
+    /**
+     * The resolved profile carries the optional `kernel.symbols.kptr_restrict`
+     * image offset. Older profiles omit it; the run-start pre-flight refuses
+     * such a profile when a guard-neutralising route is selected, the vivo
+     * hooks_defend guard is present and kptr_restrict is 2.
+     */
+    val hasKptrRestrictSymbol: Boolean = false,
 ) {
     companion object {
         /** The native syscall vocabulary. */
@@ -386,20 +399,6 @@ data class StrideProbe(
     val decided: Boolean,
 )
 
-/**
- * The stride probe's outcome. Applicability is the caller's decision (the probe
- * runs only when the document targets the running kernel), so a probe that ran
- * either produced a table or failed. A failure must not be mistaken for
- * "skipped": a profile saved without its measured stride cannot be imported or
- * run, so the generation flow ends in the failed step instead of the save step.
- */
-sealed interface StrideProbeOutcome {
-    data class Probed(val probe: StrideProbe) : StrideProbeOutcome
-
-    /** The probe ran but produced no usable table (killed, non-zero, empty). */
-    data class Failed(val reason: String) : StrideProbeOutcome
-}
-
 sealed interface ParseResult {
     /** Fields only an xbl_config/uefi sidecar can supply (e.g.
      * `devices.<id>.phys.load`) that the parsed profile is still missing. */
@@ -423,6 +422,14 @@ sealed interface ParseResult {
         val physOffsetPresent: Boolean = false,
         /** The image's `timer` block was derived and validated. */
         val timerDerived: Boolean = false,
+        /** Sidecar images the extractor needs to settle the boot command line
+         * (empty unless a cmdline-dependent timer guard was blocked). */
+        val requiredImages: List<PhysImage> = emptyList(),
+        /** The extractor refused a GhostLock document for an incomplete
+         * physical pair on a platform with no compiled default. */
+        val physRequired: Boolean = false,
+        /** The input carried no boot header; the cmdline needs boot.img. */
+        val requiresBootImage: Boolean = false,
         /**
          * The generated document itself. The app stores no profile: the caller
          * probes it, applies the chosen stride in memory and requires an export
@@ -448,5 +455,15 @@ sealed interface ParseResult {
 
     data object AlreadyPresent : ParseResult
 
-    data class Failed(val code: Int, val reason: String? = null) : ParseResult
+    data class Failed(
+        val code: Int,
+        val reason: String? = null,
+        /** Sidecar images the extractor needs to settle the boot command line. */
+        val requiredImages: List<PhysImage> = emptyList(),
+        /** The extractor refused a GhostLock document for an incomplete
+         * physical pair on a platform with no compiled default. */
+        val physRequired: Boolean = false,
+        /** The input carried no boot header; the cmdline needs boot.img. */
+        val requiresBootImage: Boolean = false,
+    ) : ParseResult
 }

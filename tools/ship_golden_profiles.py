@@ -29,7 +29,10 @@ Usage:
     tools/ship_golden_profiles.py --refresh-all  # rewrite every store-derived asset
     tools/ship_golden_profiles.py --refresh --force  # drop asset-only facts explicitly
 
-Paths default to this checkout; override with --store/--assets.
+Paths default to this checkout; override with --store/--assets. Profile
+verification is delegated to the extractor's unified `--verify-profile`
+command (--extractor or GHOSTLOCK_EXTRACT_BIN, default
+build/extract/release/ghostlock-extract).
 """
 import argparse
 import copy
@@ -38,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,6 +68,15 @@ class NotShippable(Exception):
     pass
 
 
+# Mechanical meta keys the tool interprets may carry a trailing `# comment`
+# (`corpus = excluded  # ...`). Prose keys keep `#` inside their sentences
+# (`GitHub issue #50`), so only these keys are stripped.
+_COMMENTED_META_KEYS = {
+    "release", "corpus", "profile_provenance", "phys", "phys_offset", "soc",
+    "soc_family", "device", "devices", "stride", "pipeline", "accept",
+}
+
+
 def parse_meta(directory):
     fields = {}
     for line in open(os.path.join(directory, "meta.txt"), encoding="utf-8", errors="replace"):
@@ -71,7 +84,10 @@ def parse_meta(directory):
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        fields.setdefault(key.strip(), value.strip())
+        key, value = key.strip(), value.strip()
+        if key in _COMMENTED_META_KEYS:
+            value = value.split("#", 1)[0].strip()
+        fields.setdefault(key, value)
     return fields
 
 
@@ -249,76 +265,180 @@ def _cleaned_asset(path):
     return document
 
 
-UMH_CARRIER_KEYS = (
-    "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
-    "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
-    "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
-    "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
-    "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
-    "fops_write",
+DEFAULT_EXTRACTOR = os.path.join(APP, "build", "extract", "release", "ghostlock-extract")
+SOC_FAMILIES = ("qcom", "mtk", "google", "xring", "unknown")
+
+
+def resolve_extractor(explicit=None):
+    """The extractor binary that owns profile verification."""
+    path = explicit or os.environ.get("GHOSTLOCK_EXTRACT_BIN") or DEFAULT_EXTRACTOR
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        raise SystemExit(
+            f"error: extractor binary not found: {path}; build it with "
+            "`cargo build --release` in tools/extract_rs (or pass --extractor)"
+        )
+    return path
+
+
+def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=True):
+    """Run the extractor's unified `--verify-profile` command on HOCON or JSON
+    text and return its JSON report."""
+    args = [extractor, "--verify-profile", "-", "--format", "json"]
+    if soc_family in SOC_FAMILIES:
+        args += ["--soc-family", soc_family]
+    devices = [device for device in devices if device]
+    if devices:
+        args += ["--device", devices[0]]
+        for device in devices[1:]:
+            args += ["--device-alias", device]
+    if not require_stride:
+        args += ["--allow-null-stride"]
+    proc = subprocess.run(args, input=text, capture_output=True, text=True)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(
+            f"extractor --verify-profile failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"extractor --verify-profile returned invalid JSON: {error}\n{proc.stderr}"
+        ) from error
+
+
+def verify_document(extractor, document, soc_family=None, devices=(), require_stride=True):
+    return verify_profile(
+        extractor,
+        json.dumps(document),
+        soc_family=soc_family,
+        devices=devices,
+        require_stride=require_stride,
+    )
+
+
+def verify_asset(extractor, path, soc_family=None, devices=(), require_stride=True):
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    return verify_profile(
+        extractor, text, soc_family=soc_family, devices=devices, require_stride=require_stride,
+    )
+
+
+def verification_errors(release, report):
+    return [
+        f"{release}: {error.get('path')}: {error.get('message')}"
+        for error in report.get("errors", [])
+    ]
+
+
+def profile_conf_problems(extractor, store):
+    """Handed-out store `profile.conf` artifacts are verified by the same
+    unified validator (including exempt candidate entries)."""
+    problems = []
+    for path in sorted(glob.glob(os.path.join(store, "*", "profile.conf"))):
+        document = _asset_document(path)
+        # Pre-v4 files are historical ground-truth records, not current
+        # profile artifacts (e.g. the converted v3 records on old entries).
+        if not isinstance(document, dict) or document.get("schema_version") != 4:
+            continue
+        directory = os.path.dirname(path)
+        meta_path = os.path.join(directory, "meta.txt")
+        meta = parse_meta(directory) if os.path.isfile(meta_path) else {}
+        family = soc_family_of(meta, directory) if meta else None
+        devices = entry_devices(meta, directory) if meta else []
+        report = verify_asset(extractor, path, family, devices)
+        for error in report.get("errors", []):
+            problems.append(
+                f"{os.path.relpath(path, store)}: {error.get('path')}: {error.get('message')}"
+            )
+    return problems
+
+
+# Hand-finished bundled assets: shipped in index.conf with no shippable store
+# entry to derive them from. Every index.conf asset that is neither a shippable
+# golden, a template, nor listed here fails --check. `soc_family` is the
+# platform the physical-pair rule is decided on ("unverified" records an
+# upstream device-less profile whose platform cannot be checked and whose pair
+# rule is therefore not applied; the app itself still fails closed on a
+# non-Qualcomm device).
+HAND_FINISHED_ASSETS = {
+    "5.4.233-qgki-gbb70cde46897": {
+        "soc_family": "qcom",
+        "note": "hand-finished DirtyFrag module chain (Mi 11 Pro, SM8350)",
+    },
+    "5.4.274-qgki-g76ac0b265f44": {
+        "soc_family": "qcom",
+        "note": "hand-finished DirtyFrag module chain (Mi 11, SM8350)",
+    },
+    "6.1.145-android14-11-geaa643a2c0ee-ab14763719": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.138-android14-11-g2ecae636cf9b-ab14676408": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.138-android14-11-g151cf2b6bfbe-ab13719792": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g74d1702dab4d-ab14669069": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g09f1c0074ad7-ab14226177": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.157-android14-11-ga8b0b542991e-ab15601211": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g9b69cc399ae1-ab14819715": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "5.10.246-android12-9-00032-gc8d19ae79d9f-ab15925918": {
+        "soc_family": "qcom",
+        "note": "issue #10 app-generated timer-only profile (schema 3 migrated to 4); device-confirmed 2026-12-09; no boot.img in hand, so hand-finished instead of a store entry",
+    },
+}
+
+
+def soc_family_of(meta, directory):
+    """The platform family for the physical-pair rule.
+
+    Mirrors the app's `physRule` + the store harness's meta derivation: the
+    `soc` line names the vendor; when it is absent a Qualcomm sidecar
+    (`xbl_config.*` / `uefi*`) identifies qcom, else the family is unknown
+    (which needs both physical halves like every non-Qualcomm platform)."""
+    text = (meta.get("soc") or "").strip().lower()
+    if any(token in text for token in ("unisoc", "sprd", "spreadtrum")):
+        return "unknown"
+    if any(token in text for token in ("mediatek", "mtk", "dimensity", "helio")):
+        return "mtk"
+    if any(token in text for token in ("google", "tensor")):
+        return "google"
+    if "xring" in text:
+        return "xring"
+    if any(token in text for token in ("qualcomm", "qcom", "snapdragon")) or text.startswith("qc"):
+        return "qcom"
+    for pattern in ("xbl_config.*", "uefi*"):
+        if (glob.glob(os.path.join(directory, pattern))
+                or glob.glob(os.path.join(directory, "devices", "*", pattern))):
+            return "qcom"
+    if glob.glob(os.path.join(directory, "devices", "*", "vendor_boot.*")):
+        return "mtk"
+    return "unknown"
+
+
+_W1_REQUIRED_SYMBOLS = ("init_task", "init_cred", "root_task_group", "selinux_state")
+_W1_REQUIRED_TASK_FIELDS = (
+    "prio", "normal_prio", "sched_task_group", "pi_lock", "pi_waiters",
+    "pi_top_task", "pi_blocked_on", "pid", "tgid", "atomic_flags",
+    "real_cred", "cred", "comm", "tasks", "seccomp",
 )
 
-
-def umh_stage_complete(document):
-    """Mirror ProfileResolver.umhStageComplete: the KDP-safe stage is armed
-    only when its core facts, carrier and delivery probe are all present."""
-    ghostlock = document.get("ghostlock")
-    if not isinstance(ghostlock, dict):
-        return False
-    umh = ghostlock.get("umh")
-    if not isinstance(umh, dict):
-        return False
-    sub = umh.get("subprocess_info")
-    comp = umh.get("completion")
-    carrier = umh.get("carrier")
-    delivery = umh.get("delivery")
-    if not all(isinstance(x, dict) for x in (sub, comp, carrier, delivery)):
-        return False
-    if not all(umh.get(k) is not None for k in ("text_base_delta", "exec_work", "work_func")):
-        return False
-    if not all(sub.get(k) is not None
-               for k in ("complete", "path", "argv", "envp", "wait", "init", "cleanup")):
-        return False
-    if not all(comp.get(k) is not None for k in ("done", "wait", "task_list")):
-        return False
-    if not all(carrier.get(k) is not None for k in UMH_CARRIER_KEYS):
-        return False
-    return all(delivery.get(k) is not None for k in ("entry_data", "value"))
-
-
-def asset_pipeline_order(path):
-    """The fixed ladder the cleaned asset's verdict derives, or None."""
-    document = _cleaned_asset(path)
-    if document is None:
-        return None
-    ghostlock = document.get("ghostlock")
-    timer = document.get("timer")
-    kernel = document.get("kernel") or {}
-    if ghostlock is None:
-        return ["timer"] if timer is not None else None
-    if isinstance(ghostlock, dict) and ghostlock.get("module") is not None:
-        return ["module"]
-    if kernel.get("kdp") is True:
-        # Mirrors ProfileResolver.pipelineOrder: on KDP the timer is null,
-        # DirtyFrag is feasible when the kernel says so, and GhostLock is the
-        # complete KDP-safe UMH stage.
-        order = []
-        if kernel.get("dirtyfrag") == "feasible":
-            order.append("dirtyfrag")
-        if umh_stage_complete(document):
-            order.append("ghostlock")
-        return order
-    if kernel.get("dirtyfrag") == "feasible":
-        return ["dirtyfrag", "ghostlock"]
-    return ["ghostlock"]
-
-def asset_has_stride(path):
-    """Whether the cleaned asset states `kernel.heap.stride`."""
-    document = _cleaned_asset(path)
-    if document is None:
-        return False
-    heap = (document.get("kernel") or {}).get("heap")
-    return isinstance(heap, dict) and heap.get("stride") is not None
 
 MISSING = object()
 
@@ -491,7 +611,7 @@ def asset_route_names(path):
         return []
     return [name for name, branch in syscalls.items() if branch is not None]
 
-def validate(entry):
+def validate(entry, extractor):
     options = read_options(entry["directory"])
     devices = entry_devices(entry["meta"], entry["directory"])
     if not devices:
@@ -505,12 +625,62 @@ def validate(entry):
         acceptance=entry_acceptance(entry["directory"], devices),
     )
     entry["feasible_pipelines"] = feasible_pipelines(options)
+    entry["soc_family"] = soc_family_of(entry["meta"], entry["directory"])
+    entry["verify"] = verify_document(
+        extractor, compose_document(entry) or {}, entry["soc_family"], devices,
+    )
+    entry["requires_w1"] = bool(entry["verify"].get("requires_w1"))
     return entry
 
 
 def index_releases(assets):
     text = open(os.path.join(assets, "index.conf"), encoding="utf-8").read()
     return set(re.findall(r'release\s*=\s*"([^"]+)"', text))
+
+
+def index_entries(assets):
+    """The `(release, file)` pairs of index.conf, in order."""
+    text = open(os.path.join(assets, "index.conf"), encoding="utf-8").read()
+    return re.findall(r'release\s*=\s*"([^"]+)"[^}]*file\s*=\s*"([^"]+)"', text)
+
+
+def index_coverage_problems(extractor, assets_dir, index_pairs, shipped_releases, only=()):
+    """Every index.conf asset must be a shippable golden validated above, a
+    reference template, or an explicitly recorded HAND_FINISHED_ASSETS entry.
+    Hand-finished entries are verified by the same extractor command (their
+    recorded `soc_family` decides the physical-pair rule; "unverified" skips
+    that rule)."""
+    problems = []
+    listed = {release for release, _ in index_pairs}
+
+    def selected(release):
+        return not only or any(needle in release for needle in only)
+
+    for release, file_name in index_pairs:
+        if not selected(release):
+            continue
+        if release.endswith("-template"):
+            continue
+        if release in HAND_FINISHED_ASSETS:
+            spec = HAND_FINISHED_ASSETS[release]
+            family = None if spec["soc_family"] == "unverified" else spec["soc_family"]
+            path = os.path.join(assets_dir, file_name)
+            try:
+                report = verify_asset(extractor, path, soc_family=family)
+            except OSError:
+                problems.append(f"{release}: hand-finished asset unreadable")
+                continue
+            problems.extend(verification_errors(release, report))
+            continue
+        if release not in shipped_releases:
+            problems.append(
+                f"{release}: asset in index.conf is not a shippable store golden and "
+                "not a recorded hand-finished exception"
+            )
+    for release in sorted(HAND_FINISHED_ASSETS):
+        if selected(release) and release not in listed:
+            problems.append(f"{release}: recorded hand-finished asset is not in index.conf")
+    return problems
 
 
 def add_index_entries(text, releases):
@@ -723,6 +893,11 @@ def main():
     parser.add_argument("--store", default=DEFAULT_STORE)
     parser.add_argument("--assets", default=DEFAULT_ASSETS)
     parser.add_argument(
+        "--extractor", default=None,
+        help="ghostlock-extract binary used for profile verification "
+             "(default: build/extract/release/ghostlock-extract, or GHOSTLOCK_EXTRACT_BIN)",
+    )
+    parser.add_argument(
         "--only", action="append", default=[],
         help="limit to releases matching any given substring (debugging)",
     )
@@ -735,6 +910,7 @@ def main():
     if args.check and (args.apply or args.refresh or args.refresh_all):
         parser.error("--check is mutually exclusive with --apply/--refresh/--refresh-all")
 
+    extractor = resolve_extractor(args.extractor)
     found, exempt = candidates(args.store)
     index = index_releases(args.assets)
     assets = {
@@ -752,7 +928,7 @@ def main():
             if not os.path.isfile(asset_path):
                 continue
             try:
-                validate(entry)
+                validate(entry, extractor)
                 entry["choice_pipeline_order"] = choose_pipeline_order(
                     entry["options"], entry["meta"]
                 )
@@ -760,6 +936,10 @@ def main():
                 continue
             except PipelineChoiceRequired as error:
                 failed.append((release, str(error)))
+                continue
+            errors = verification_errors(release, entry.get("verify", {}))
+            if errors:
+                failed.append((release, "; ".join(errors[:3])))
                 continue
             if not args.force:
                 lost = asset_only_facts(entry, asset_path)
@@ -782,6 +962,7 @@ def main():
         return 1 if failed else 0
 
     bundled = 0
+    bundled_releases = set()
     missing = []
     mismatched_entries = []
     for entry in found:
@@ -791,27 +972,38 @@ def main():
         asset_path = os.path.join(args.assets, release + ".conf")
         has_asset = os.path.isfile(asset_path)
         try:
-            validate(entry)
+            validate(entry, extractor)
         except NotShippable as error:
             reason = str(error)
-            # A hand-finished asset is the documented exception when the store
-            # entry has no superset / no sidecar set / mixed physical pairs.
-            # A stale asset on a kernel with no feasible route or pipeline is
-            # a real content failure.
-            hand_finished = has_asset and not any(
-                phrase in reason
-                for phrase in ("no feasible route", "no feasible pipeline")
-            )
-            if hand_finished:
-                bundled += 1
-            elif has_asset:
+            # An asset backed by a store entry that cannot produce a shippable
+            # profile is a failure, not a hand-finished exception: the
+            # hand-finished assets are the explicit HAND_FINISHED_ASSETS table.
+            if has_asset:
                 entry["reasons"] = [f"asset present but entry is not shippable: {reason}"]
-                missing.append(entry)
+                mismatched_entries.append(entry)
             else:
                 exempt.append((release, reason))
             continue
         feasible = entry["feasible_pipelines"]
         if has_asset:
+            errors = verification_errors(release, entry.get("verify", {}))
+            if errors:
+                entry["reasons"] = errors[:6]
+                mismatched_entries.append(entry)
+                continue
+            try:
+                asset_report = verify_asset(
+                    extractor, asset_path, entry["soc_family"], entry["devices"]
+                )
+            except Exception as error:  # noqa: BLE001
+                entry["reasons"] = [f"asset verification failed: {error}"]
+                mismatched_entries.append(entry)
+                continue
+            asset_errors = verification_errors(release, asset_report)
+            if asset_errors:
+                entry["reasons"] = asset_errors[:6]
+                mismatched_entries.append(entry)
+                continue
             if not feasible:
                 entry["reasons"] = ["asset present but no feasible pipeline"]
                 missing.append(entry)
@@ -822,7 +1014,7 @@ def main():
                 entry["reasons"] = [str(error)]
                 missing.append(entry)
                 continue
-            chosen = asset_pipeline_order(asset_path)
+            chosen = asset_report.get("pipeline_order")
             if chosen is None:
                 entry["reasons"] = [
                     f"asset has no pipeline line (expected {', '.join(expected)})"
@@ -847,13 +1039,6 @@ def main():
                 entry["reasons"] = ["asset present but not in index.conf"]
                 missing.append(entry)
                 continue
-            if entry.get("stride") and not asset_has_stride(asset_path):
-                entry["reasons"] = [
-                    f"asset has no mm_struct_sz (entry stride {entry['stride']}); "
-                    "use --refresh"
-                ]
-                missing.append(entry)
-                continue
             facts = fact_mismatches(entry, asset_path)
             if facts:
                 entry["reasons"] = [
@@ -865,6 +1050,7 @@ def main():
                 mismatched_entries.append(entry)
                 continue
             bundled += 1
+            bundled_releases.add(release)
             continue
         try:
             entry["choice_pipeline_order"] = choose_pipeline_order(
@@ -877,7 +1063,7 @@ def main():
         except NotShippable as error:
             exempt.append((release, str(error)))
             continue
-        entry["reasons"] = []
+        entry["reasons"] = verification_errors(release, entry.get("verify", {}))[:6]
         if release not in index:
             entry["reasons"].append("not in index.conf")
         entry["reasons"].append("no asset file")
@@ -894,6 +1080,20 @@ def main():
         module_checked, module_gates, module_problems = check_module_profiles(args.assets)
         for problem in module_problems:
             print(f"MODULE {problem}")
+        conf_problems = profile_conf_problems(extractor, args.store)
+        for problem in conf_problems:
+            print(f"PROFILE {problem}")
+        index_pairs = index_entries(args.assets)
+        coverage_problems = index_coverage_problems(
+            extractor, args.assets, index_pairs, bundled_releases, only=args.only
+        )
+        for problem in coverage_problems:
+            print(f"COVERAGE {problem}")
+        hand_finished = sum(
+            1 for release, _ in index_pairs
+            if release in HAND_FINISHED_ASSETS
+            and (not args.only or any(needle in release for needle in args.only))
+        )
         print(
             f"{bundled} bundled, {len(missing)} missing, "
             f"{len(mismatched_entries)} mismatched, {len(exempt)} exempt"
@@ -902,7 +1102,17 @@ def main():
             f"module profiles: {module_checked} checked, {module_gates} layout gate(s), "
             f"{len(module_problems)} problem(s)"
         )
-        return 1 if missing or mismatched_entries or module_problems else 0
+        print(
+            f"profile.conf audit: {len(conf_problems)} problem(s)"
+        )
+        print(
+            f"index coverage: {hand_finished} hand-finished checked, "
+            f"{len(coverage_problems)} problem(s)"
+        )
+        return 1 if (
+            missing or mismatched_entries or module_problems or conf_problems
+            or coverage_problems
+        ) else 0
 
     if not missing:
         for entry in mismatched_entries:
@@ -932,6 +1142,10 @@ def main():
                 if lost:
                     failures.append((entry["release"], _refuse_drop_reason(lost)))
                     continue
+        errors = verification_errors(entry["release"], entry.get("verify", {}))
+        if errors:
+            failures.append((entry["release"], "; ".join(errors[:3])))
+            continue
         if "choice_pipeline_order" not in entry:
             try:
                 entry["choice_pipeline_order"] = choose_pipeline_order(

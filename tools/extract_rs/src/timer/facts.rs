@@ -31,6 +31,10 @@ pub enum Source {
     Slabinfo,
     /// Another runtime read (`/proc/config.gz`, the leak/probe).
     Runtime,
+    /// Kernel boot command line (boot header / vendor_boot / DTB bootargs /
+    /// built-in CONFIG_CMDLINE): a boot-time, per-ROM fact (e.g. the dynamic
+    /// `task_struct` size from `android_arch_task_struct_size=`).
+    Bootarg,
     /// A labelled family template (the only heuristic).
     Template,
     /// An explicit operator override.
@@ -47,6 +51,7 @@ impl Source {
             Source::BtfFallback => "btf-fallback",
             Source::Slabinfo => "slabinfo",
             Source::Runtime => "runtime",
+            Source::Bootarg => "bootarg",
             Source::Template => "template",
             Source::Explicit => "explicit",
             Source::Compile => "compile",
@@ -62,7 +67,7 @@ impl Source {
              * assumption `create_size == sizeof(T)`, which a vendor build can
              * violate; it is no stronger than a template. */
             Source::BtfFallback => Confidence::Template,
-            Source::Slabinfo | Source::Runtime => Confidence::Runtime,
+            Source::Slabinfo | Source::Runtime | Source::Bootarg => Confidence::Runtime,
             Source::Template | Source::Explicit => Confidence::Template,
             Source::Compile => Confidence::Default,
         }
@@ -254,6 +259,12 @@ pub struct CredLayout {
     pub group_info_offset: u32,
     /// `task_security_struct.sid`.
     pub sid_offset: Option<u32>,
+    /// Byte offset of the SELinux cred blob inside `cred->security`
+    /// (`selinux_blob_sizes.lbs_cred`, assigned at boot by
+    /// `lsm_set_blob_size()` in CONFIG_LSM order). `Some(0)` = SELinux is the
+    /// first cred-blob LSM; `Some(n)` = an earlier cred-blob LSM (e.g.
+    /// Landlock) owns the first `n` bytes. `None` = not derived.
+    pub security_blob: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +311,7 @@ pub const TEMPLATE_5_10: Template = Template {
         ucounts_offset: None,
         group_info_offset: 0x90,
         sid_offset: Some(4),
+        security_blob: None,
     },
     timer_node_off: 0x78,
     trace_gfp_off: 0x14,
@@ -352,6 +364,8 @@ leak.cred = 0xffffff8801234560
         assert_eq!(Source::Image.confidence(), Confidence::Image);
         assert_eq!(Source::Btf.confidence(), Confidence::Image);
         assert_eq!(Source::Slabinfo.confidence(), Confidence::Runtime);
+        assert_eq!(Source::Bootarg.confidence(), Confidence::Runtime);
+        assert_eq!(Source::Bootarg.as_str(), "bootarg");
         assert_eq!(Source::Template.confidence(), Confidence::Template);
         assert_eq!(Source::Compile.confidence(), Confidence::Default);
     }

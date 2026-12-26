@@ -69,6 +69,14 @@ timer = null              # the timer engine; null when the image has no timer b
   device the map does not name is refused (fail-closed); there is no neutral
   fallback. The running device's entry supplies
   `phys.load` / `phys.offset` (the physical load and the DRAM base).
+  Compiled physical defaults exist **only** for an explicitly detected
+  Qualcomm device (`P0_KERNEL_PHYS_LOAD` or `QC_GKI_6_12_PHYS_LOAD`, and
+  `P0_PHYS_OFFSET`). MediaTek, Google/Tensor, Xring and any unrecognised SoC
+  have no compiled default: both halves are required, and a null half fails
+  closed at import and in the native's address resolution. The extractor
+  enforces the same rule with `--soc-family`: on a non-Qualcomm platform an
+  incomplete pair never yields a GhostLock document — a derived timer block
+  becomes the timer-only document, otherwise generation fails closed (exit 8).
 - `kernel` is always present. `ghostlock` and `timer` name the engines: at least
   one is non-null.
 
@@ -107,7 +115,7 @@ kernel {
 `image_base` is the image's link-time base (`_text`). Every symbol is an
 image-relative offset, quoted hex; the native adds the runtime KASLR slide.
 
-Sixteen required keys, fixed:
+Sixteen required keys, fixed, plus one optional key:
 
 | key | meaning | source |
 |---|---|---|
@@ -117,8 +125,14 @@ Sixteen required keys, fixed:
 | `boot_id` | the boot-id word | main extractor |
 | `panic_on_warn`, `root_user`, `init_user_ns`, `init_ucounts`, `init_groups` | the timer engine's symbol kit | timer analyzer |
 | `sig_enforce` | the module-signature enforcement bool; the W1s gate clears it with an 8-byte zero write when sysfs reports enforcement (`null` when absent or unsafe) | main extractor |
+| `kptr_restrict` | **optional**: image offset of the `kptr_restrict` sysctl; the timer's vivo `hooks_defend` neutraliser clears it before the BPF/BTF symbol lookup when the guard is armed and kptr_restrict is 2; omitted on profiles derived before this key or when the symbol is absent | main extractor |
 
 `init_ucounts` is `null` on a kernel without ucounts (5.x).
+`kptr_restrict` is optional: older profiles omit it; at runtime the timer's
+auto gate needs it only when `hooks_defend` is present and the guest's
+`/proc/sys/kernel/kptr_restrict` is 2. The app's pre-flight refuses a timer
+profile that omits the key when the shell probe reports the guard present and
+kptr_restrict 2 (or unreadable), with a prompt to re-derive the profile.
 `sig_enforce` is always stated: the extractor emits an offset only when the
 symbol exists and the next symbol in kallsyms is at least 8 bytes away (the
 leaf write stores 8 bytes), and writes `null` otherwise (`CONFIG_MODULE_SIG_PROTECT`
@@ -141,6 +155,7 @@ struct.cred {
   uid = 4
   security = 120
   security_sid = 4
+  security_blob = 16   # optional; absent = 0
   caps { offset = 40, count = 5, mask = "0x1ffffffffff" }
   refs {
     user       { offset = 128, image = "0xffffffc0827af5e0" }
@@ -160,6 +175,17 @@ struct.cred {
   `image` is the kernel VA the member must point at after the copy.
 - The timer analyzer supplies `security_sid`, the reference offsets and any
   block its BTF states; a value it does not state stays `null` (no opinion).
+- `security_blob` (optional, decimal, absent = 0) is the byte offset of the
+  SELinux cred blob inside the composite `cred->security` LSM blob
+  (`selinux_blob_sizes.lbs_cred`, assigned at boot by `lsm_set_blob_size()`
+  in the `CONFIG_LSM` order: `ALIGN(previous, 8)`, each LSM's cred-blob size
+  from BTF). 0 when SELinux is the first cred-blob LSM (no Landlock ahead of
+  it); on a kernel with `CONFIG_SECURITY_LANDLOCK=y` ahead of SELinux (e.g.
+  CPH2695 6.18.21) it is 16. The timer's fake cred writes the SELinux
+  `osid`/`sid` at `security_blob` and leaves the earlier bytes zero (Landlock's
+  `domain == NULL`). Emitted only when nonzero; an `lsm=`/`security=`/
+  `selinux=0` command-line override is refused by the extractor rather than
+  guessed.
 
 ### 3.4 `struct.waiter`
 

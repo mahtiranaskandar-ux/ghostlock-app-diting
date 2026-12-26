@@ -5,6 +5,17 @@ record).** This is the follow-up to the PD2507 evidence:
 [`VR-KO.md`](../../../VR-KO.md) §4–§6 and the two QEMU labs under
 `external/port/vivo-pd2507-z10turbo-plus-2026-11-29/qemu-vrko/` and `…/qemu-timer/`.
 
+> **Update 2026-12-21 — flags-only clear applied.** The design below records the original
+> two-write policy. The second write at `(child_task+0x2c)&~7` = `task+0x28` has been removed:
+> that word is `thread_info.cpu` on 6.x and `thread_info.scs_sp` on 5.10
+> (`CONFIG_SHADOW_CALL_STACK=y`), while the single 8-byte zero write at `task+0x0`
+> (`thread_info.flags`) already clears tag A (`+0x4` on 6.1, `+0x6` on 6.6/6.12) and the
+> `TIF_SYSCALL_TRACEPOINT` bit that gates the module's `sys_exit` kill handler; the surviving
+> tag B at `+0x2c` is never evaluated. `vrko_targets` now has only `flags_word`;
+> `VRKO_CLEAR_TAGB_FAILED` and `VR_TAG_B_OFF` (`src/core/profile/macros.h`) are gone. Validated
+> in QEMU on PD2507, iQOO 12, 6.12.58 X300 Pro BSP and 5.10.246 forced-on; mechanism and record:
+> [`VR-KO.md`](../../../VR-KO.md) §4.1 and `external/port/vrko-tagfix-qemu-2026-12-21/`.
+
 ## 1. Problem
 
 The vr.ko per-task tag clear exists in exactly one of the two code paths that need it:
@@ -285,3 +296,23 @@ Landed as designed, with one plumbing addition the plan did not name.
   passes four arguments to the three-argument `Pipeline::run`. Proven pre-existing in a clean HEAD
   worktree. The module was added to that target's sources so the harness links once its call site is
   updated; fixing the harness is its own change.
+
+## Addendum (2026-12-26): tagged-address ABI restore after the flags-word zero
+
+The 8-byte zero at `task+0x0` (W2b `vrko_clear`, and GhostLock W3's seccomp clear) also clears
+arm64 `thread_info.flags` bit 26, `TIF_TAGGED_ADDR`. `access_ok()` untags user pointers only when
+that bit is set, and bionic/Scudo hands the native tool heap pointers with a non-zero top byte
+(`0xb400007f…`), so the cleared child fails every syscall whose buffer is a heap pointer with
+`EFAULT` — the timer guard child's `read(/sys/kernel/btf/vmlinux)` into a `malloc`'d buffer hit it
+first (issue #60 rc6), and the earlier GhostLock `execl()` heap-path EFAULT was the same effect.
+
+Fix: `vrko_tagged_addr_save()` / `vrko_tagged_addr_restore(saved)` in `vrko_tag.{c,h}`
+(errno-preserving `PR_GET/SET_TAGGED_ADDR_CTRL`; no-op when the ABI was not enabled). The timer's
+`wait_child_main` saves before the hello/spin and restores immediately after the release handle;
+the GhostLock victim child saves at `child_main` entry and restores on every command before
+dispatch. The restore issues `PR_SET_TAGGED_ADDR_CTRL` with the saved mask, setting bit 26 only —
+tag A and `TIF_SYSCALL_TRACEPOINT` stay zero, and tag B stays untouched.
+
+Evidence: `external/port/vivo-vr-tagged-addr-2026-12-26/` — mechanism probe (`tagprobe/`), QEMU
+exact V2648 Image + armed `hooks_defend` + `vklp`/`vr.ko` before (device EFAULT line reproduced)
+and after (`CHAIN-VERDICT ok`), hooks_defend-only control unchanged. Device gate open.

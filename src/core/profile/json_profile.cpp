@@ -245,6 +245,14 @@ namespace ghostlock::json_profile {
         };
         const char *const kKernelKeys[] = {
             "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp",
+            "pipe",
+        };
+        const char *const kPipeKeys[] = {
+            "anon_pipe_buf_ops", "info_size", "info_alloc", "bufs", "head",
+            "tail", "buffer_size", "ring_bytes", "buffer_page",
+            "buffer_offset", "buffer_len", "buffer_ops", "buffer_flags",
+            "buffer_private", "struct_page_size", "page_offset_base",
+            "vmemmap_start", "layout_source",
         };
         const char *const kSymbolKeys[] = {
             "init_task",      "init_cred",       "root_task_group",
@@ -252,7 +260,7 @@ namespace ghostlock::json_profile {
             "security_hook_heads", "nf_logger",  "loggers_0_1",
             "boot_id",        "panic_on_warn",   "root_user",
             "init_user_ns",   "init_ucounts",    "init_groups",
-            "sig_enforce",
+            "sig_enforce",    "kptr_restrict",
         };
         const char *const kStructKeys[] = {
             "task", "cred", "waiter", "rt_mutex", "selinux_state",
@@ -266,7 +274,7 @@ namespace ghostlock::json_profile {
         };
         const char *const kCredKeys[] = {
             "copy_size", "usage", "uid", "security", "security_sid", "caps",
-            "refs",
+            "refs", "security_blob",
         };
         const char *const kUsageKeys[] = {"offset", "size", "value"};
         const char *const kCapsKeys[] = {"offset", "count", "mask"};
@@ -284,8 +292,10 @@ namespace ghostlock::json_profile {
             "text_base_delta", "exec_work",        "work_func",
             "subprocess_info", "completion",       "slide",
             "host",            "carrier",          "delivery",
+            "slide_leak",
         };
         const char *const kUmhDeliveryKeys[] = {"entry_data", "value"};
+        const char *const kUmhSlideLeakKeys[] = {"kind", "offset"};
         const char *const kUmhSubKeys[] = {
             "work", "complete", "path", "argv", "envp", "wait", "init",
             "cleanup", "data",
@@ -399,6 +409,7 @@ namespace ghostlock::json_profile {
                 {"loggers_0_1", &out->offsets.slide_loggers_0_1},
                 {"boot_id", &out->offsets.slide_boot_id},
                 {"sig_enforce", &out->offsets.sig_enforce},
+                {"kptr_restrict", &out->offsets.kptr_restrict},
             };
             for (const auto &entry: table) {
                 unsigned long long value = 0;
@@ -678,6 +689,57 @@ namespace ghostlock::json_profile {
             }
             return opt_u32(heap, "collisions", "kernel.heap",
                            out->misc.kernelsnitch_collisions, c);
+        }
+
+        /* The node-free pipe R/W carrier
+         * (docs/analysis/pipe-rw-carrier-plan.md). Every member is optional
+         * here; `has_pipe()` is the fail-closed completeness gate. */
+        bool map_pipe(const gl_json_value *kernel, profile::kernel_offsets *out,
+                      ctx &c) {
+            const gl_json_value *pipe = member(kernel, "pipe");
+
+            if (null_or_absent(pipe)) return true;
+            if (!want_object(pipe, "kernel.pipe", c)) return false;
+            if (!keys_of(pipe, kPipeKeys, "kernel.pipe", c)) return false;
+            profile::PipeFacts &p = out->pipe;
+            if (!opt_u64(pipe, "anon_pipe_buf_ops", "kernel.pipe",
+                         p.anon_pipe_buf_ops, c) ||
+                !opt_u32(pipe, "info_size", "kernel.pipe", p.info_size, c) ||
+                !opt_u32(pipe, "info_alloc", "kernel.pipe", p.info_alloc, c) ||
+                !opt_u32(pipe, "bufs", "kernel.pipe", p.bufs, c) ||
+                !opt_u32(pipe, "head", "kernel.pipe", p.head, c) ||
+                !opt_u32(pipe, "tail", "kernel.pipe", p.tail, c) ||
+                !opt_u32(pipe, "buffer_size", "kernel.pipe",
+                         p.buffer_size, c) ||
+                !opt_u32(pipe, "ring_bytes", "kernel.pipe",
+                         p.ring_bytes, c) ||
+                !opt_u32(pipe, "buffer_page", "kernel.pipe",
+                         p.buffer_page, c) ||
+                !opt_u32(pipe, "buffer_offset", "kernel.pipe",
+                         p.buffer_offset, c) ||
+                !opt_u32(pipe, "buffer_len", "kernel.pipe",
+                         p.buffer_len, c) ||
+                !opt_u32(pipe, "buffer_ops", "kernel.pipe",
+                         p.buffer_ops, c) ||
+                !opt_u32(pipe, "buffer_flags", "kernel.pipe",
+                         p.buffer_flags, c) ||
+                !opt_u32(pipe, "buffer_private", "kernel.pipe",
+                         p.buffer_private, c) ||
+                !opt_u32(pipe, "struct_page_size", "kernel.pipe",
+                         p.struct_page_size, c) ||
+                !opt_u64(pipe, "page_offset_base", "kernel.pipe",
+                         p.page_offset_base, c) ||
+                !opt_u64(pipe, "vmemmap_start", "kernel.pipe",
+                         p.vmemmap_start, c)) {
+                return false;
+            }
+            const gl_json_value *source = member(pipe, "layout_source");
+            if (!null_or_absent(source)) {
+                if (source->type != GL_JSON_STRING) {
+                    return fail(c, "profile: kernel.pipe.layout_source is not a string");
+                }
+            }
+            return true;
         }
 
         bool map_devices(const gl_json_value *devices, profile::kernel_offsets *out,
@@ -1276,6 +1338,40 @@ namespace ghostlock::json_profile {
                     return false;
                 }
             }
+
+            /* The runtime-slide leak recipe (docs/analysis/phys-slide-oracle-plan.md):
+             * both members are set or the block is absent; kind is a known
+             * enum and offset a nonzero 4-byte-aligned image offset. */
+            const gl_json_value *leak = member(umh, "slide_leak");
+            if (!null_or_absent(leak)) {
+                if (!want_object(leak, "ghostlock.umh.slide_leak", c)) return false;
+                if (!keys_of(leak, kUmhSlideLeakKeys, "ghostlock.umh.slide_leak", c)) {
+                    return false;
+                }
+                const gl_json_value *kind = member(leak, "kind");
+                if (kind == nullptr || kind->type != GL_JSON_STRING) {
+                    return fail(c, "profile: ghostlock.umh.slide_leak.kind is not a word");
+                }
+                profile::UmhLeakKind parsed_kind;
+                if (strcmp(kind->string, "kmem_timer_create") == 0) {
+                    parsed_kind = profile::UmhLeakKind::KmemTimerCreate;
+                } else {
+                    return fail(c,
+                                "profile: ghostlock.umh.slide_leak.kind has an "
+                                "unknown value '%s'",
+                                kind->string);
+                }
+                std::optional<uint64_t> offset;
+                if (!opt_u64(leak, "offset", "ghostlock.umh.slide_leak", offset, c)) {
+                    return false;
+                }
+                if (!offset.has_value() || *offset == 0 || (*offset & 3) != 0) {
+                    return fail(c,
+                                "profile: ghostlock.umh.slide_leak.offset must be "
+                                "a nonzero 4-byte-aligned image offset");
+                }
+                u.slide_leak = profile::UmhSlideLeak{parsed_kind, *offset};
+            }
             return true;
         }
 
@@ -1400,6 +1496,7 @@ namespace ghostlock::json_profile {
             if (!map_symbols(kernel, out, c)) break;
             if (!map_struct(kernel, out, c)) break;
             if (!map_heap(kernel, out, c)) break;
+            if (!map_pipe(kernel, out, c)) break;
 
             const gl_json_value *ghostlock = member(root, "ghostlock");
             if (null_or_absent(ghostlock)) {

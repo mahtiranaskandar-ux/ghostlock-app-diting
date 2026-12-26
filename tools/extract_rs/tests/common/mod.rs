@@ -17,7 +17,17 @@ pub struct Meta {
     pub dir: PathBuf,
     pub release: String,
     pub corpus: Option<String>,
+    /// `profile_provenance` from meta.txt (`image-only`, `qemu-facts`, …).
+    /// The golden-profile set is the candidates minus the non-shipping ones.
+    pub profile_provenance: Option<String>,
     pub phys: Option<u64>,
+    pub phys_offset: Option<u64>,
+    /// The measured mm_struct slab stride recorded in meta.txt (`stride`), the
+    /// device-side fact the store overlays on a W1 profile at ship time.
+    pub stride: Option<u64>,
+    /// Explicit SoC family for the physical-pair fail-closed rule. Derived
+    /// from the entry's `soc` line when absent.
+    pub soc_family: Option<String>,
     /// Phone codename the entry's sidecars belong to; drives the --device cut.
     /// This is the primary device (the first of [devices]).
     pub device: Option<String>,
@@ -25,16 +35,56 @@ pub struct Meta {
     /// Empty on a legacy root-sidecar entry.
     pub devices: Vec<String>,
     pub image: Option<PathBuf>,
+    /// The stored Android boot container (`<entry>/boot.img`), when present.
+    /// It carries the v3/v4 header (header_version + header cmdline) that the
+    /// raw `Image-*` loses.
+    pub boot_img: Option<PathBuf>,
 }
 
 impl Meta {
     pub fn image(&self) -> &Path {
         self.image.as_deref().expect("corpus entry has an image")
     }
+
+    /// The extractor input: the stored `boot.img` when the entry carries one
+    /// (the real Android boot container, with the header cmdline and
+    /// `header_version` the command-line gate needs), else the raw `Image-*`.
+    pub fn input(&self) -> &Path {
+        self.boot_img.as_deref().unwrap_or_else(|| self.image())
+    }
+}
+
+/// True when the entry carries a sidecar with one of the given file names,
+/// either at its root or under `devices/<codename>/`.
+fn glob_matches(dir: &Path, name: &str) -> bool {
+    let name = name.trim_end_matches('*');
+    let check = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|file| file.starts_with(name))
+                })
+            })
+            .unwrap_or(false)
+    };
+    if check(dir) {
+        return true;
+    }
+    std::fs::read_dir(dir.join("devices"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().is_dir() && check(&entry.path()))
+        })
+        .unwrap_or(false)
 }
 
 fn parse_phys(text: &str) -> Option<u64> {
-    let text = text.trim();
+    // meta values may carry a parenthetical derivation note after the number.
+    let text = text.split_whitespace().next()?.trim();
     match text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -50,7 +100,12 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
     let text = std::fs::read_to_string(dir.join("meta.txt")).ok()?;
     let mut release = None;
     let mut corpus = None;
+    let mut profile_provenance = None;
     let mut phys = None;
+    let mut phys_offset = None;
+    let mut stride = None;
+    let mut soc = None;
+    let mut soc_family = None;
     let mut device = None;
     let mut devices: Vec<String> = Vec::new();
     let mut image = None;
@@ -66,7 +121,16 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
         match key.trim() {
             "release" => release = Some(value.trim_matches('"').to_string()),
             "corpus" => corpus = Some(value.to_string()),
+            "profile_provenance" => {
+                profile_provenance = Some(value.trim_matches('"').to_string())
+            }
             "phys" => phys = parse_phys(value),
+            "phys_offset" => phys_offset = parse_phys(value),
+            "stride" => stride = parse_phys(value),
+            "soc" => soc = Some(value.to_string()),
+            "soc_family" => {
+                soc_family = Some(value.trim_matches('"').to_string())
+            }
             "device" => device = Some(value.trim_matches('"').to_string()),
             "devices" => devices.extend(
                 value
@@ -117,14 +181,52 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
         }
     }
     let device = device.or_else(|| devices.first().cloned());
+    /* A stored Android boot container is the real extractor input: it keeps
+     * the v3/v4 header (`header_version`, `cmdline`) the raw Image loses. */
+    let boot_img = {
+        let default = dir.join("boot.img");
+        if default.is_file() {
+            Some(default)
+        } else {
+            None
+        }
+    };
+    /* The corpus invocation passes the same family the app would pass. The
+     * entry's `soc` line is the recorded witness; blank/old entries with a
+     * Qualcomm sidecar are qcom; everything else is unknown. */
+    if soc_family.is_none() {
+        let lower = soc.unwrap_or_default().to_lowercase();
+        let family = if lower.contains("unisoc")
+            || lower.contains("sprd")
+            || lower.contains("spreadtrum")
+        {
+            "unknown"
+        } else if lower.contains("mediatek") || lower.contains("mtk") {
+            "mtk"
+        } else if lower.contains("google") {
+            "google"
+        } else if lower.contains("qualcomm") || lower.contains("qcom") || lower == "qc" {
+            "qcom"
+        } else if glob_matches(&dir, "xbl_config.*") || glob_matches(&dir, "uefi.img") {
+            "qcom"
+        } else {
+            "unknown"
+        };
+        soc_family = Some(family.to_string());
+    }
     Some(Meta {
         dir: dir.to_path_buf(),
         release,
         corpus,
+        profile_provenance,
         phys,
+        phys_offset,
+        stride,
+        soc_family,
         device,
         devices,
         image,
+        boot_img,
     })
 }
 
@@ -153,7 +255,7 @@ pub fn collect_all(root: &Path) -> Vec<Meta> {
             eprintln!("skip (corpus {kind}): {}", dir.display());
             continue;
         }
-        if meta.image.is_none() {
+        if meta.image.is_none() && meta.boot_img.is_none() {
             eprintln!("skip (no image): {}", dir.display());
             continue;
         }
@@ -186,7 +288,10 @@ pub fn sidecar_args(dir: &Path) -> Vec<std::ffi::OsString> {
 pub struct Run {
     pub exit: Option<i32>,
     pub stdout: String,
+    /// The last device's stderr (single-device entries: the whole stderr).
     pub stderr: String,
+    /// Every device run's stderr concatenated, for cross-device log checks.
+    pub stderr_all: String,
     pub args: Vec<String>,
 }
 
@@ -204,11 +309,17 @@ pub fn sidecar_dir_for(meta: &Meta, device: Option<&str>) -> PathBuf {
 
 fn build_command(bin: &str, meta: &Meta, sidecar_dir: &Path, accepted: Option<&Acceptance>) -> Command {
     let mut command = Command::new(bin);
-    command.arg(meta.image());
+    command.arg(meta.input());
     /* An entry may need both: a sidecar for the offset (dtbo) and a
      * meta-stated load the sidecar cannot prove (the tegu Pixel 9a). */
     if let Some(phys) = meta.phys {
         command.arg("--phys").arg(format!("0x{phys:x}"));
+    }
+    if let Some(offset) = meta.phys_offset {
+        command.arg("--phys-offset").arg(format!("0x{offset:x}"));
+    }
+    if let Some(family) = &meta.soc_family {
+        command.arg("--soc-family").arg(family);
     }
     command.args(sidecar_args(sidecar_dir));
     if let Some(accepted) = accepted {
@@ -289,8 +400,23 @@ pub fn options_path(meta: &Meta) -> PathBuf {
 /// run supplies the shared sections, `document.devices` collects every pair in
 /// the schema shape, and `device_analysis` collects the per-pair evidence.
 pub fn run_options(bin: &str, meta: &Meta, out: &Path) -> Run {
+    run_options_extra(bin, meta, out, &[])
+}
+
+/// The app's generation invocation: the maximal superset pass plus
+/// `--anchor` and `--feasible-out`, the flags `parseSource` passes.
+pub fn run_generation(bin: &str, meta: &Meta, out: &Path, feasible_out: &Path) -> Run {
+    let extra = [
+        "--anchor".to_string(),
+        "--feasible-out".to_string(),
+        feasible_out.to_string_lossy().into_owned(),
+    ];
+    run_options_extra(bin, meta, out, &extra)
+}
+
+fn run_options_extra(bin: &str, meta: &Meta, out: &Path, extra: &[String]) -> Run {
     if meta.devices.is_empty() {
-        return run_options_one(bin, meta, &meta.dir, None, out);
+        return run_options_one(bin, meta, &meta.dir, None, out, extra);
     }
     /* The document carries one shared anchor/scratch, so an acceptance is a
      * claim about every device the document names. The merged shared sections
@@ -328,6 +454,7 @@ pub fn run_options(bin: &str, meta: &Meta, out: &Path) -> Run {
      * document carries all of them. */
     let mut pairs = serde_json::Map::new();
     let mut last: Option<Run> = None;
+    let mut all_stderr = String::new();
     for device in &meta.devices {
         let dir = sidecar_dir_for(meta, Some(device));
         let stem = out
@@ -335,10 +462,18 @@ pub fn run_options(bin: &str, meta: &Meta, out: &Path) -> Run {
             .and_then(|name| name.to_str())
             .unwrap_or("options.json");
         let tmp = out.with_file_name(format!("{stem}.{device}.tmp"));
-        let run = run_options_one(bin, meta, &dir, Some(device), &tmp);
+        let run = run_options_one(bin, meta, &dir, Some(device), &tmp, extra);
+        if !run.stderr.is_empty() {
+            all_stderr.push_str(&run.stderr);
+            if !run.stderr.ends_with('\n') {
+                all_stderr.push('\n');
+            }
+        }
         let ok = matches!(run.exit, Some(0) | Some(7));
         if !ok || !tmp.is_file() {
             let _ = std::fs::remove_file(&tmp);
+            let mut run = run;
+            run.stderr_all = all_stderr;
             return run;
         }
         let text = std::fs::read_to_string(&tmp).unwrap_or_else(|err| {
@@ -415,7 +550,9 @@ pub fn run_options(bin: &str, meta: &Meta, out: &Path) -> Run {
     }
     let text = serde_json::to_string_pretty(&base).expect("serialize merged superset");
     std::fs::write(out, text + "\n").expect("write merged superset");
-    last.expect("at least one device run")
+    let mut last = last.expect("at least one device run");
+    last.stderr_all = all_stderr;
+    last
 }
 
 /// A document with its per-device pair map blanked, for the cross-device
@@ -428,7 +565,14 @@ fn without_devices(document: &serde_json::Value) -> serde_json::Value {
     document
 }
 
-fn run_options_one(bin: &str, meta: &Meta, sidecars: &Path, device: Option<&str>, out: &Path) -> Run {
+fn run_options_one(
+    bin: &str,
+    meta: &Meta,
+    sidecars: &Path,
+    device: Option<&str>,
+    out: &Path,
+    extra: &[String],
+) -> Run {
     let accepted = plan_acceptance(meta, device);
     let mut command = build_command(bin, meta, sidecars, accepted.as_ref());
     let profile = out.with_extension("conf.tmp");
@@ -438,7 +582,8 @@ fn run_options_one(bin: &str, meta: &Meta, sidecars: &Path, device: Option<&str>
         .arg("--out")
         .arg(&profile)
         .arg("--options-out")
-        .arg(out);
+        .arg(out)
+        .args(extra);
     if let Some(device) = device {
         command.arg("--device").arg(device);
     }
@@ -448,10 +593,12 @@ fn run_options_one(bin: &str, meta: &Meta, sidecars: &Path, device: Option<&str>
         .collect();
     let output = command.output().expect("run extractor");
     let _ = std::fs::remove_file(&profile);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Run {
         exit: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr: stderr.clone(),
+        stderr_all: stderr,
         args,
     }
 }
@@ -473,10 +620,12 @@ pub fn run_no_disasm(bin: &str, meta: &Meta, route: &str) -> Run {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let output = command.output().expect("run extractor");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Run {
         exit: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr_all: stderr.clone(),
+        stderr,
         args,
     }
 }

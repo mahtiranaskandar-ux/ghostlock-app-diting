@@ -62,7 +62,12 @@ timer = null              # 定时器引擎；镜像没有定时器块时写 nul
 - `schema_version` 固定为 `4`。v1/v2/v3 文档被拒绝，不做升级。
 - `devices` 是 `null` 或**文档支持的所有身份**的 map。map 中没有当前设备即拒绝
   （fail-closed），没有中性回退。当前设备的条目提供 `phys.load` / `phys.offset`
-  （物理加载地址与 DRAM 基址）。
+  （物理加载地址与 DRAM 基址）。只有显式识别为 Qualcomm 的设备拥有编译默认值
+  （`P0_KERNEL_PHYS_LOAD` 或 `QC_GKI_6_12_PHYS_LOAD`，以及 `P0_PHYS_OFFSET`）；
+  MediaTek、Google/Tensor、Xring 以及未识别的 SoC 没有任何编译默认值，两个字段都
+  必须由 profile 提供，缺一即在导入与 native 地址解析处 fail-closed。提取器通过
+  `--soc-family` 执行同一规则：非 Qualcomm 平台上物理对不完整时绝不产出 GhostLock
+  文档——已推导出定时器块则输出 timer-only 文档，否则生成 fail-closed（退出码 8）。
 - `kernel` 永远存在。`ghostlock` 与 `timer` 指定引擎：至少一个非空。
 
 ### 2.1 引擎选择（没有 pipeline 列表）
@@ -98,7 +103,7 @@ kernel {
 `image_base` 是镜像的链接基址（`_text`）。每个符号都是镜像相对偏移，带引号十六进制；
 native 加上运行期 KASLR 滑移。
 
-十六个必填键固定：
+十六个必填键固定，另有一个可选键：
 
 | 键 | 含义 | 来源 |
 |---|---|---|
@@ -108,8 +113,13 @@ native 加上运行期 KASLR 滑移。
 | `boot_id` | boot-id 字 | 主提取器 |
 | `panic_on_warn`、`root_user`、`init_user_ns`、`init_ucounts`、`init_groups` | 定时器引擎的符号组 | 定时器分析器 |
 | `sig_enforce` | 模块签名强制开关；sysfs 报告强制时，W1s 阶段用 8 字节零写入清除它（符号缺失或不安全时为 `null`） | 主提取器 |
+| `kptr_restrict` | **可选**：`kptr_restrict` sysctl 的镜像偏移；定时器的 vivo `hooks_defend` 中和器在守卫已启用且 kptr_restrict=2 时，在 BPF/BTF 符号查找前清除它；旧配置或符号缺失时省略 | 主提取器 |
 
 没有 ucounts 的内核（5.x）`init_ucounts` 为 `null`。
+`kptr_restrict` 为可选键：旧配置省略；运行时定时器自动门仅在存在
+`hooks_defend` 且 `/proc/sys/kernel/kptr_restrict` 为 2 时需要它。app 的
+pre-flight 在 shell 探测到守卫存在且 kptr_restrict 为 2（或不可读）时，会
+拒绝缺少该键的定时器配置并提示用 boot 镜像重新生成。
 `sig_enforce` 必须出现：提取器只在符号存在且 kallsyms 中下一个符号距它至少
 8 字节时输出偏移（叶子写入一次写 8 字节），否则写 `null`
 （`CONFIG_MODULE_SIG_PROTECT` 会编译掉该符号；手填 profile 在未推导前写 `null`）。

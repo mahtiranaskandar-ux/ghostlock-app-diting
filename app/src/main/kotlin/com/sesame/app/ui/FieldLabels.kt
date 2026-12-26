@@ -58,6 +58,7 @@ private val SymbolLabels: Map<String, Int> = mapOf(
     "init_user_ns" to R.string.field_symbol_init_user_ns,
     "init_ucounts" to R.string.field_symbol_init_ucounts,
     "init_groups" to R.string.field_symbol_init_groups,
+    "kptr_restrict" to R.string.field_symbol_kptr_restrict,
 )
 
 private val TaskLabels: Map<String, Int> = mapOf(
@@ -155,6 +156,7 @@ internal fun fieldLabelRes(path: String): Int? {
         "kernel.struct.cred.uid" -> R.string.field_cred_uid
         "kernel.struct.cred.security" -> R.string.field_cred_security
         "kernel.struct.cred.security_sid" -> R.string.field_cred_security_sid
+        "kernel.struct.cred.security_blob" -> R.string.field_cred_security_blob
         "kernel.struct.cred.caps.offset" -> R.string.field_cred_caps_offset
         "kernel.struct.cred.caps.count" -> R.string.field_cred_caps_count
         "kernel.struct.cred.caps.mask" -> R.string.field_cred_caps_value

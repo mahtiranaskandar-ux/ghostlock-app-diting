@@ -442,6 +442,10 @@ pub struct ConfInputs<'a> {
     /// The KDP-safe stage's per-image facts. `Some` only when KDP is present
     /// and every core fact derived; the block's absence disables the stage.
     pub umh: Option<&'a crate::umh::UhmFacts>,
+    /// The node-free pipe R/W carrier's per-image facts
+    /// (`docs/analysis/pipe-rw-carrier-plan.md`). Absent withholds the block
+    /// and the stage keeps the legacy miscdevice carrier.
+    pub pipe: Option<&'a crate::pipe::PipeFacts>,
 }
 
 /// The two page-free Stage 1 profile blocks.
@@ -569,11 +573,39 @@ pub fn conf_document(
     built
 }
 
+pub fn render_conf_with_timer_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    timer: Option<&document::Node>,
+    edit: F,
+) -> String {
+    render_conf_mode_edit(input, device, false, timer, edit)
+}
+
+pub fn render_conf_facts_only_with_timer_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    timer: Option<&document::Node>,
+    edit: F,
+) -> String {
+    render_conf_mode_edit(input, device, true, timer, edit)
+}
+
 fn render_conf_mode(
     input: &ConfInputs<'_>,
     device: Option<&str>,
     facts_only: bool,
     timer: Option<&document::Node>,
+) -> String {
+    render_conf_mode_edit(input, device, facts_only, timer, |_| {})
+}
+
+fn render_conf_mode_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    facts_only: bool,
+    timer: Option<&document::Node>,
+    edit: F,
 ) -> String {
     let release = input.release;
     let device_label = device.unwrap_or("<device>");
@@ -633,7 +665,8 @@ fn render_conf_mode(
         fact_sources.insert(0, format!("device={name}"));
     }
 
-    let built = conf_document(input, device, facts_only, timer);
+    let mut built = conf_document(input, device, facts_only, timer);
+    edit(&mut built);
     format!(
         "# GhostLock kernel profile: {release} (HOCON, self-contained).\n# fact_sources: {}\n{}",
         fact_sources.join("; "),
@@ -722,6 +755,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "vendor_boot header (MediaTek)",
             image_base: None,
         };
@@ -756,6 +790,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "test",
             image_base: Some(0xffff_ffc0_0800_0000),
         };
@@ -793,6 +828,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -840,6 +876,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -927,6 +964,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1026,6 +1064,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
         });
         assert!(out.contains("caps {\n        offset = 40"));
         assert!(out.contains("copy_size = 128"));
@@ -1088,6 +1127,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
         });
         /* A 5.x block keeps its copy size: `security + 8` is not sizeof(cred)
          * there (the fields follow `security`). Its cap set is the image's
@@ -1120,6 +1160,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
         });
         assert!(out.contains("devices.<device>.phys.load=2818572288 (--phys)"));
         assert!(out.contains("devices = null"));
@@ -1167,6 +1208,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1380,6 +1422,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1409,6 +1452,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1449,6 +1493,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1630,6 +1675,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 

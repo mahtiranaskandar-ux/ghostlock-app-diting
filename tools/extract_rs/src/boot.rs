@@ -137,6 +137,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arm64_image_facts_read_text_offset_and_reject_non_images() {
+        let mut image = vec![0u8; 64];
+        image[8..16].copy_from_slice(&0u64.to_le_bytes());
+        image[16..24].copy_from_slice(&0x2282a00u64.to_le_bytes());
+        image[24..32].copy_from_slice(&0xau64.to_le_bytes());
+        image[56..60].copy_from_slice(b"ARM\x64");
+        let facts = arm64_image_facts(&image);
+        assert!(facts.magic_ok);
+        assert_eq!(facts.text_offset, Some(0));
+        assert_eq!(facts.image_size, Some(0x2282a00));
+        assert_eq!(facts.flags, Some(0xa));
+        let bad = arm64_image_facts(b"not an image");
+        assert!(!bad.magic_ok);
+        assert_eq!(bad.text_offset, None);
+    }
+
+    #[test]
     fn android_header_cmdline_reads_the_v3_v4_field() {
         let cmdline = b"console=tty0 sched_proxy_exec=0";
         let mut raw = vec![0u8; 2048];
@@ -215,13 +232,42 @@ mod tests {
     }
 }
 
+/// Platform-agnostic facts from the arm64 Image header (`arch/arm64/include/
+/// asm/image.h`). `text_offset` is at `0x8`, `image_size` at `0x10`, `flags`
+/// at `0x18`; the `ARMd` magic sits at `0x38`. A non-arm64 blob leaves every
+/// field `None` rather than failing the image parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImageFacts {
+    pub text_offset: Option<u64>,
+    pub image_size: Option<u64>,
+    pub flags: Option<u64>,
+    pub magic_ok: bool,
+}
+
+pub fn arm64_image_facts(image: &[u8]) -> ImageFacts {
+    if image.len() < 64 || &image[56..60] != b"ARM\x64" {
+        return ImageFacts::default();
+    }
+    let rd_u64 = |off: usize| u64::from_le_bytes(image[off..off + 8].try_into().unwrap());
+    ImageFacts {
+        text_offset: Some(rd_u64(8)),
+        image_size: Some(rd_u64(16)),
+        flags: Some(rd_u64(24)),
+        magic_ok: true,
+    }
+}
+
 pub struct BootImage {
     pub kernel: Vec<u8>,
     pub mtk_lz4: bool,
     pub mtk_gzip: bool,
+    /// Android boot header version (3 or 4); `None` for a raw Image or gzip.
+    /// The v3/v4 layout splits the kernel command line across the boot header,
+    /// vendor_boot and the DTB `/chosen/bootargs`; see `cmdline`.
+    pub header_version: Option<u32>,
     /// Android boot v3/v4 header `cmdline` (None for a raw Image or gzip).
     /// The effective kernel command line is this plus the vendor_boot header
-    /// cmdline and the DTB `/chosen/bootargs`; see `proxy_exec`.
+    /// cmdline and the DTB `/chosen/bootargs`; see `cmdline`.
     pub cmdline: Option<String>,
 }
 
@@ -239,6 +285,10 @@ fn android_header_cmdline(raw: &[u8]) -> Option<String> {
 }
 
 impl BootImage {
+    pub fn image_facts(&self) -> ImageFacts {
+        arm64_image_facts(&self.kernel)
+    }
+
     pub fn load(path: &Path) -> Result<BootImage> {
         let mut raw = std::fs::read(path)?;
         if raw.len() >= 8 && &raw[..8] == ANDROID_MAGIC {
@@ -256,6 +306,7 @@ impl BootImage {
             kernel: raw,
             mtk_lz4: false,
             mtk_gzip: false,
+            header_version: None,
             cmdline: None,
         })
     }
@@ -285,6 +336,7 @@ impl BootImage {
                 kernel,
                 mtk_lz4: true,
                 mtk_gzip: false,
+                header_version: Some(version),
                 cmdline,
             });
         }
@@ -294,6 +346,7 @@ impl BootImage {
                 kernel,
                 mtk_lz4: false,
                 mtk_gzip: true,
+                header_version: Some(version),
                 cmdline,
             });
         }
@@ -301,6 +354,7 @@ impl BootImage {
             kernel: kernel.to_vec(),
             mtk_lz4: false,
             mtk_gzip: false,
+            header_version: Some(version),
             cmdline,
         })
     }
@@ -377,13 +431,6 @@ impl BootImage {
                             }
                         }
                         break;
-                    }
-                    if scan > str_end {
-                        eprintln!(
-                            "warning: BTF strings table extends past the declared \
-                             str_len by 0x{:x} bytes",
-                            scan - str_end
-                        );
                     }
                     total = total.max(scan - pos);
                 }

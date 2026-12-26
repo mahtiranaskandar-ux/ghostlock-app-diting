@@ -46,14 +46,20 @@ class MainActivity : ComponentActivity() {
     private val documentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val request = pendingDocumentRequest
         pendingDocumentRequest = null
-        if (uri != null && request != null) viewModel.onDocumentResult(request, uri.toString())
+        if (request == null) return@registerForActivityResult
+        if (uri != null) {
+            viewModel.onDocumentResult(request, uri.toString())
+        } else {
+            viewModel.onDocumentPickCancelled(request)
+        }
     }
 
     private val profileDocumentCreator =
-        /* octet-stream, not text/plain: SAF appends ".txt" to a text/plain
-         * document whose name is not a recognised text extension, which turned
-         * "…conf" into "…conf.txt". */
-        registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
+        /* text/x-conf, not text/plain (which turns "…conf" into "…conf.txt")
+         * and not application/octet-stream (ColorOS maps it to ".bin" and
+         * strips the title's extension). ColorOS maps text/x-conf to ".conf";
+         * AOSP/HyperOS keep the suggested .conf name unchanged. */
+        registerForActivityResult(ActivityResultContracts.CreateDocument("text/x-conf")) { uri: Uri? ->
             viewModel.onExportProfileDocumentPicked(uri?.toString())
         }
 

@@ -487,7 +487,9 @@ fn display_or_null<T: Display>(value: Option<T>) -> String {
 fn phys_provenance(source: &str) -> (Source, Confidence) {
     match source {
         "xbl_config FDT" | "uefi memory map" | "vendor_boot header (MediaTek)"
-        | "MediaTek DRAM base" => (Source::Bootloader, Confidence::Derived),
+        | "MediaTek DRAM base" | "vendor_boot DTB /memory + S-Boot rule" => {
+            (Source::Bootloader, Confidence::Derived)
+        }
         "--phys" => (Source::Operator, Confidence::Default),
         _ => (Source::CompiledDefault, Confidence::Default),
     }
@@ -696,6 +698,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "test",
         }
     }
