@@ -12,6 +12,7 @@ import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CarrierSelectionProtocol
 import com.sesame.app.data.CrashEvidenceStore
 import com.sesame.app.data.Cve99491
+import com.sesame.app.data.Cve99491ModuleExtractor
 import com.sesame.app.data.Cve99491RunContract
 import com.sesame.app.data.Cve99491ShellFacts
 import com.sesame.app.data.Cve99491StatusLine
