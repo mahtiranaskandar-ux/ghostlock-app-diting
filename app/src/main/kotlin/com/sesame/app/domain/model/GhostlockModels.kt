@@ -340,8 +340,7 @@ data class Cve99491KsuPlan(
     val packageName: String,
     val label: String,
     val kmi: String,
-    val libksudSpec: String,
-    val koSpec: String,
+    val ksudSpec: String,
 )
 
 /**

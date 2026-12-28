@@ -81,7 +81,7 @@ class Cve99491Runner(private val context: Context) {
                     session = null,
                 )
             }
-            arrayOf(plan.libksudSpec, plan.koSpec)
+            arrayOf(plan.ksudSpec, plan.kmi)
         } else {
             emptyArray()
         }

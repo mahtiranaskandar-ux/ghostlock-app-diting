@@ -12,7 +12,6 @@ import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CarrierSelectionProtocol
 import com.sesame.app.data.CrashEvidenceStore
 import com.sesame.app.data.Cve99491
-import com.sesame.app.data.Cve99491Handoff
 import com.sesame.app.data.Cve99491RunContract
 import com.sesame.app.data.Cve99491ShellFacts
 import com.sesame.app.data.Cve99491StatusLine
@@ -1305,29 +1304,29 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             callback.onLog("<s> error: KSU handoff plan is malformed")
             return false
         }
-        val (libSpec, koSpec) = plan
-        val libParsed = Cve99491.parseApkMemberSpec(libSpec)
-        val koParsed = Cve99491.parseApkMemberSpec(koSpec)
-        if (libParsed == null || libParsed.second != Cve99491Handoff.LIBKSUD_MEMBER) {
-            callback.onLog("<s> error: KSU libksud asset spec is invalid")
+        val (payloadSpec, kmi) = plan
+        if (!Cve99491ModuleExtractor.isValidPayloadSpec(payloadSpec)) {
+            callback.onLog("<s> error: KSU payload location is invalid")
             return false
         }
-        if (koParsed == null || !Cve99491.isValidKsuModuleMember(koParsed.second)) {
-            callback.onLog("<s> error: KSU module asset spec is invalid")
+        if (!Cve99491.isValidKmi(kmi)) {
+            callback.onLog("<s> error: KSU payload KMI is invalid")
             return false
         }
-        val libBytes = Cve99491.readApkMember(
-            libSpec, Cve99491.MAX_LIBKSUD_BYTES, requireElf = true,
+        val payloadBytes = Cve99491ModuleExtractor.readPayload(
+            payloadSpec, Cve99491.MAX_LIBKSUD_BYTES,
         )
-        if (libBytes == null || libBytes.isEmpty()) {
-            callback.onLog("<s> error: KSU libksud failed validation")
+        if (payloadBytes == null || payloadBytes.isEmpty() ||
+            !Cve99491.isElfAarch64(payloadBytes)
+        ) {
+            callback.onLog("<s> error: KSU payload is unreadable or not a 64-bit arm64 ELF")
             return false
         }
-        val koBytes = Cve99491.readApkMember(
-            koSpec, Cve99491.MAX_KO_BYTES, requireElf = true,
+        val koBytes = Cve99491ModuleExtractor.extractModule(
+            payloadBytes, kmi, Cve99491.MAX_KO_BYTES,
         )
-        if (koBytes == null || koBytes.isEmpty()) {
-            callback.onLog("<s> error: KSU module failed validation")
+        if (koBytes == null || koBytes.isEmpty() || !Cve99491.isElfAarch64(koBytes)) {
+            callback.onLog("<s> error: KSU payload has no valid embedded ${kmi}_kernelsu.ko module")
             return false
         }
         val symsBytes = readAssetBounded(Cve99491.SYMS_ASSET, Cve99491.MAX_SYMS_BYTES)
@@ -1342,7 +1341,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         if (!Cve99491ServiceFs.createExclusive(
                 File(runDir, Cve99491.FILE_LIBKSUD).path,
                 Cve99491.MODE_INPUT,
-                libBytes,
+                payloadBytes,
             ) ||
             !Cve99491ServiceFs.createExclusive(
                 File(runDir, Cve99491.FILE_KO).path,
@@ -1613,7 +1612,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         if (!Regex("[A-Za-z0-9-]{1,128}").matches(bootId)) {
             return fail("invalid boot_id")
         }
-        if (variant == Cve99491Variant.KSU_HANDOFF && ksuPlan.size != 4) {
+        if (variant == Cve99491Variant.KSU_HANDOFF && ksuPlan.size != 2) {
             return fail("KSU handoff plan is malformed")
         }
         val bootBefore = currentBootId()

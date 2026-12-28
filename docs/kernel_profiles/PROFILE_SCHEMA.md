@@ -338,11 +338,11 @@ verbatim, never by device name or the `devices` map; no `garnet`/`diting`
 device entry is added to the bundled profile (`devices = null`).
 
 The block is a declaration only: Garnet/Diting's exploit constants and fixed
-parameters stay inside its binary. Manager discovery, KernelSU manager APK
-extraction (`libksud.so` and the matching `<kmi>_kernelsu.ko`) and temporary
-run-directory lifecycle remain app-side and are not profile keys. The release
-symbol table ships as a release asset checked for existence and non-empty
-bytes, never as a manager payload.
+parameters stay inside its binary. Manager discovery, KernelSU manager payload
+selection (the discovered ksud payload location and its embedded matching
+`<kmi>_kernelsu.ko` module) and temporary run-directory lifecycle remain
+app-side and are not profile keys. The release symbol table ships as a release
+asset checked for existence and non-empty bytes, never as a manager payload.
 
 ## 6. Validation and feedback
 

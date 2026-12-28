@@ -234,7 +234,7 @@ object Cve99491Preflight {
         Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE ->
             "no viable installed KernelSU manager for the current KMI"
         Cve99491PreflightFailure.KSU_PAYLOAD_MISSING ->
-            "installed manager APK lacks the matching kernelsu.ko/libksud.so"
+            "installed manager payload lacks a readable ksud with the matching embedded kernelsu.ko module"
         Cve99491PreflightFailure.SYMS_ASSET_INVALID ->
             "bundled CVE-2026-99491 symbol asset is missing or unreadable"
     }

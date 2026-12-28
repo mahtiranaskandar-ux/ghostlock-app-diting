@@ -61,8 +61,10 @@ interface IGhostlockUserService {
     /* Garnet/Diting CVE-2026-99491 boundary. Facts are the shell-side
      * preflight inputs; startCve99491 builds and runs the fixed argv itself
      * (never shell-interpreted). ksuPlan is
-     * [libksudSpec, koSpec] or empty for the
-     * temporary-root variant. The callback reports the start/run outcome;
+     * [ksudSpec, kmi] (the manager-discovered payload location and exact KMI)
+     * or empty for the temporary-root variant. The service re-reads the
+     * payload, extracts the matching embedded module and stages both bounded
+     * into the private run dir. The callback reports the start/run outcome;
      * a successful temporary-root run keeps the rootserver session alive
      * in this service until cve99491Command/stopCve99491/rebuild cleanup. */
     String[] readCve99491Facts() = 11;

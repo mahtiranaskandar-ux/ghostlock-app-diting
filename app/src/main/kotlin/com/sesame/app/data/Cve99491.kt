@@ -2,8 +2,6 @@ package com.sesame.app.data
 
 import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.ProfileConfig
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
 
 /**
  * Fixed facts and gates for the Garnet/Diting CVE-2026-99491 engine.
@@ -193,81 +191,16 @@ object Cve99491 {
         return dot && label > 0
     }
 
-    /** A staged module member is exactly `assets/<safe-kmi>_kernelsu.ko`. */
-    fun isValidKsuModuleMember(member: String): Boolean {
-        val prefix = "assets/"
-        val suffix = "_kernelsu.ko"
-        if (!member.startsWith(prefix) || !member.endsWith(suffix)) return false
-        val kmi = member.removePrefix(prefix).removeSuffix(suffix)
-        return Cve99491Handoff.isSafeKmi(kmi)
-    }
+    fun isValidKmi(kmi: String): Boolean =
+        Regex("android[0-9]+-[0-9]+\\.[0-9]+").matches(kmi)
 
     fun isElfAarch64(bytes: ByteArray): Boolean {
         if (bytes.size < 64) return false
         for (index in ELF_MAGIC.indices) if (bytes[index] != ELF_MAGIC[index]) return false
+        if (bytes[4].toInt() != 2) return false // ELFCLASS64
         if (bytes[5].toInt() != 1) return false // ELFDATA2LSB
         val machine = (bytes[18].toInt() and 0xff) or
             ((bytes[19].toInt() and 0xff) shl 8)
         return machine == 183 // EM_AARCH64
-    }
-
-    /**
-     * A manager APK member spec (`<apk>!/<member>`) whose member is fixed and
-     * safe. The APK path must be an absolute installed path.
-     */
-    fun parseApkMemberSpec(spec: String?): Pair<String, String>? {
-        if (spec == null) return null
-        val at = spec.indexOf("!/")
-        if (at <= 0 || at + 2 >= spec.length) return null
-        val apk = spec.substring(0, at)
-        val member = spec.substring(at + 2)
-        if (!apk.startsWith("/") || apk.contains("..")) return null
-        if (!isValidApkMember(member)) return null
-        return apk to member
-    }
-
-    fun toApkMemberSpec(apk: String, member: String): String = "$apk!/$member"
-
-    fun isValidApkMember(member: String): Boolean =
-        member.isNotEmpty() && !member.startsWith("/") && !member.endsWith("/") &&
-            !member.contains("..") && !member.contains('\u0000') &&
-            member == member.trim()
-
-    /** Reads one exact APK entry with bounded size and zip-slip rejection. */
-    fun readApkMember(
-        spec: String,
-        maxBytes: Long,
-        requireElf: Boolean,
-    ): ByteArray? {
-        val parsed = parseApkMemberSpec(spec) ?: return null
-        val (apkPath, member) = parsed
-        if (!isValidApkMember(member)) return null
-        return runCatching {
-            ZipFile(apkPath).use { zip ->
-                val entry: ZipEntry = zip.getEntry(member)
-                if (entry == null || entry.isDirectory) return@use null
-                val name = entry.name
-                if (!isValidApkMember(name) || name != member) return@use null
-                if (entry.size <= 0 || entry.size > maxBytes) return@use null
-                val bytes = zip.getInputStream(entry).use { input -> readBounded(input, maxBytes) }
-                if (bytes == null || bytes.isEmpty() || bytes.size.toLong() > maxBytes) return@use null
-                if (requireElf && !isElfAarch64(bytes)) return@use null
-                bytes
-            }
-        }.getOrNull()
-    }
-
-    private fun readBounded(input: java.io.InputStream, maxBytes: Long): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > maxBytes) return null
-            out.write(buffer, 0, read)
-        }
-        return out.toByteArray()
     }
 }

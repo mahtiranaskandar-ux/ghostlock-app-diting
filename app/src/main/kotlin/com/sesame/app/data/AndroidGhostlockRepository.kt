@@ -1383,8 +1383,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     if (ksuPlan != null) {
                         appendLine("ksu_package=${ksuPlan.packageName}")
                         appendLine("ksu_kmi=${ksuPlan.kmi}")
-                        appendLine("ksu_libksud_spec=${ksuPlan.libksudSpec}")
-                        appendLine("ksu_ko_spec=${ksuPlan.koSpec}")
+                        appendLine("ksu_payload_spec=${ksuPlan.ksudSpec}")
                     }
                 }.toByteArray(StandardCharsets.UTF_8),
             )

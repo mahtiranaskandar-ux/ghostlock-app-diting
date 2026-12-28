@@ -293,8 +293,8 @@ profile 带入该块也不会提供 Garnet/Diting。选择只逐字比较 releas
 `devices` map；内置 profile 不添加 `garnet`/`diting` 设备条目（`devices = null`）。
 
 该块只是能力声明：Garnet/Diting 的利用常量与固定参数留在其二进制内。manager 发现、
-从已安装 KernelSU manager APK 提取（`libksud.so` 与匹配的 `<kmi>_kernelsu.ko`）
-以及临时运行目录生命周期都在 app 侧，不是 profile 键。release 符号表作为 release 资产随包携带，构建时仅检查存在且非空，绝不打包 manager 载荷。
+KernelSU manager 载荷选择（已发现的 ksud payload 位置及其内嵌的匹配
+`<kmi>_kernelsu.ko` 模块）以及临时运行目录生命周期都在 app 侧，不是 profile 键。release 符号表作为 release 资产随包携带，构建时仅检查存在且非空，绝不打包 manager 载荷。
 
 ## 6. 校验与反馈
 
