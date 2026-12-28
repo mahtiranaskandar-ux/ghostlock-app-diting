@@ -338,7 +338,7 @@ class Cve99491Runner(private val context: Context) {
             .debuggable(false)
             .version(BuildConfig.VERSION_CODE)
 
-    private class Binding(
+    internal class Binding(
         val service: IGhostlockUserService,
         val args: Shizuku.UserServiceArgs,
         val connection: ServiceConnection,

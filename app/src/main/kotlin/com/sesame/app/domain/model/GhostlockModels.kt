@@ -273,8 +273,9 @@ data class RouteCandidate(
         carriers = carriers,
     )
 
-    /** Derived compatibility flag; prefer [engine] in new code. */
+    /** Derived compatibility flags; prefer [engine] in new code. */
     val timer: Boolean get() = engine.isTimer
+    val isTimer: Boolean get() = engine.isTimer
     val isNative: Boolean get() = engine.isNative
     val isCve99491: Boolean get() = engine.isCve99491
     val cve99491KsuHandoff: Boolean get() = engine.cve99491KsuHandoff
