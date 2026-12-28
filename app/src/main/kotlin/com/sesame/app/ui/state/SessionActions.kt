@@ -24,11 +24,11 @@ interface HomeActions {
     /** Remove an unusable imported copy; the bundle (or nothing) applies next. */
     fun clearImport()
 
-    /** Open the root command input for an active Diting temporary rootserver. */
-    fun openDitingCommand()
+    /** Open the root command input for an active Garnet/Diting temporary rootserver. */
+    fun openCve99491Command()
 
-    /** Stop the active Diting rootserver and clean its private run dir. */
-    fun stopDiting()
+    /** Stop the active Garnet/Diting rootserver and clean its private run dir. */
+    fun stopCve99491()
 }
 
 interface RunSettingsActions {

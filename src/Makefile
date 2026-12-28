@@ -146,38 +146,38 @@ TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c cor
 TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
-# --- Diting CVE-2026-99491 temporary-root / KSU handoff tools -------------
+# --- Garnet (CVE-2026-99491) temporary-root / KSU handoff tools -----------
 # Two standalone aarch64 PIE executables delivered through Shizuku like the
-# timer tool. API 24 matches the Diting tool's fixed NDK boundary; both are
+# timer tool. API 24 matches the Garnet tool's fixed NDK boundary; both are
 # compiled from the vendored generated source set in src/cve99491/.
-DITING_API ?= 24
-DITING_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(DITING_API)-clang
-DITING_SRC := cve99491/exp.c cve99491/ko_patch.c cve99491/ksu_boot.c
-DITING_HDR := cve99491/ksu_boot.h
-DITING_FLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -fPIE -fstack-protector-strong
-DITING_LDFLAGS := -pie
-DITING_BIN := $(NATIVE_BUILD_DIR)/exp
-DITING_KSU_BIN := $(NATIVE_BUILD_DIR)/exp-ksu
+CVE99491_API ?= 24
+CVE99491_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(CVE99491_API)-clang
+CVE99491_SRC := cve99491/exp.c cve99491/ko_patch.c cve99491/ksu_boot.c
+CVE99491_HDR := cve99491/ksu_boot.h
+CVE99491_FLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -fPIE -fstack-protector-strong
+CVE99491_LDFLAGS := -pie
+CVE99491_BIN := $(NATIVE_BUILD_DIR)/cve99491
+CVE99491_KSU_BIN := $(NATIVE_BUILD_DIR)/cve99491-ksu
 
-.PHONY: all ghostlock dfprobe timer diting clean product
+.PHONY: all ghostlock dfprobe timer cve99491 clean product
 
 all: ghostlock
 
 ghostlock: $(GHOSTLOCK_BIN)
 
 timer: $(TIMER_BIN)
-diting: $(DITING_BIN) $(DITING_KSU_BIN)
+cve99491: $(CVE99491_BIN) $(CVE99491_KSU_BIN)
 
-$(DITING_BIN): $(DITING_SRC) $(DITING_HDR) Makefile
-	@echo "Using Diting compiler: $(DITING_CC)"
+$(CVE99491_BIN): $(CVE99491_SRC) $(CVE99491_HDR) Makefile
+	@echo "Using CVE-2026-99491 compiler: $(CVE99491_CC)"
 	@mkdir -p $(dir $@)
-	$(DITING_CC) $(DITING_FLAGS) $(DITING_LDFLAGS) -DDITING_NO_KSU \
-	  -o $@ $(DITING_SRC)
+	$(CVE99491_CC) $(CVE99491_FLAGS) $(CVE99491_LDFLAGS) -DCVE99491_NO_KSU \
+	  -o $@ $(CVE99491_SRC)
 
-$(DITING_KSU_BIN): $(DITING_SRC) $(DITING_HDR) Makefile
-	@echo "Using Diting compiler: $(DITING_CC)"
+$(CVE99491_KSU_BIN): $(CVE99491_SRC) $(CVE99491_HDR) Makefile
+	@echo "Using CVE-2026-99491 compiler: $(CVE99491_CC)"
 	@mkdir -p $(dir $@)
-	$(DITING_CC) $(DITING_FLAGS) $(DITING_LDFLAGS) -o $@ $(DITING_SRC)
+	$(CVE99491_CC) $(CVE99491_FLAGS) $(CVE99491_LDFLAGS) -o $@ $(CVE99491_SRC)
 
 $(TIMER_BIN): $(TIMER_SRC) $(TIMER_HDR) $(HANDOFF_HDR) Makefile
 	@echo "Using timer compiler: $(TIMER_CC)"

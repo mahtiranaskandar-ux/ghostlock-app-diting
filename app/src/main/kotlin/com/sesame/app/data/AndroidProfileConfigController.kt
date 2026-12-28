@@ -105,12 +105,12 @@ internal class AndroidProfileConfigController(
                 layers = resolution.layers,
             )
         }
-        val ditingBlock = if (Diting99491.releaseMatches(release)) {
-            ProfileResolver.ditingBlock(full)
+        val cve99491Block = if (Cve99491.releaseMatches(release)) {
+            ProfileResolver.cve99491Block(full)
         } else {
             null
         }
-        val candidates = viableRoutes(release, full, ditingBlock)
+        val candidates = viableRoutes(release, full, cve99491Block)
         val chosen = resolveRouteChoice(release, candidates)
         val route = selectedNativeRoute(release, candidates, chosen)
         val pipelineOrder = ProfileResolver.pipelineOrder(full)
@@ -161,8 +161,8 @@ internal class AndroidProfileConfigController(
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
             hasKptrRestrictSymbol = ProfileResolver.hasKptrRestrictSymbol(full),
-            ditingRootserverAvailable = ditingBlock?.rootserver == true,
-            ditingKsuHandoffAvailable = ditingBlock?.ksuHandoff == true,
+            cve99491RootserverAvailable = cve99491Block?.rootserver == true,
+            cve99491KsuHandoffAvailable = cve99491Block?.ksuHandoff == true,
         )
     }
 
@@ -363,8 +363,8 @@ internal class AndroidProfileConfigController(
     private fun viableRoutes(
         release: String,
         full: ValueMap,
-        ditingBlock: ProfileResolver.DitingBlock? =
-            if (Diting99491.releaseMatches(release)) ProfileResolver.ditingBlock(full) else null,
+        cve99491Block: ProfileResolver.Cve99491Block? =
+            if (Cve99491.releaseMatches(release)) ProfileResolver.cve99491Block(full) else null,
     ): List<RouteCandidate> {
         val order = ProfileResolver.pipelineOrder(full)
         val native = if (!ProfileResolver.requiresW1(order)) {
@@ -381,20 +381,20 @@ internal class AndroidProfileConfigController(
         } else {
             emptyList()
         }
-        /* Diting candidates are appended after the native/timer set, so they
+        /* Garnet/Diting candidates are appended after the native/timer set, so they
          * can never displace the existing default; they are gated on the exact
          * release as well as the profile's fail-closed block. */
         val base = (native + timer).sortedBy { it.name }
-        if (ditingBlock == null) return base
-        val diting = buildList {
-            if (ditingBlock.rootserver) {
-                add(RouteCandidate(Diting99491.ROUTE_ROOTSERVER, RouteEngine.DITING_ROOTSERVER))
+        if (cve99491Block == null) return base
+        val cve99491 = buildList {
+            if (cve99491Block.rootserver) {
+                add(RouteCandidate(Cve99491.ROUTE_ROOTSERVER, RouteEngine.CVE99491_ROOTSERVER))
             }
-            if (ditingBlock.ksuHandoff) {
-                add(RouteCandidate(Diting99491.ROUTE_KSU_HANDOFF, RouteEngine.DITING_KSU))
+            if (cve99491Block.ksuHandoff) {
+                add(RouteCandidate(Cve99491.ROUTE_KSU_HANDOFF, RouteEngine.CVE99491_KSU))
             }
         }
-        return base + diting
+        return base + cve99491
     }
 
     private fun timerViable(full: ValueMap): Boolean =

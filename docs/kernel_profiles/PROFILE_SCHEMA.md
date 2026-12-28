@@ -315,33 +315,34 @@ The block's own key set is fixed; a value the analyzer could not derive is
 `kernel.image_base`) from the same document; a missing symbol or reference makes
 the engine unavailable rather than partially runnable.
 
-## 5.1 `diting` (CVE-2026-99491, optional)
+## 5.1 `cve99491` (CVE-2026-99491, optional)
 
 ```hocon
-diting {
-  rootserver = true    # temporary rootserver route (`diting`)
-  ksu_handoff = true   # KernelSU handoff route (`diting_ksu`)
+cve99491 {
+  rootserver = true    # temporary rootserver route (`cve99491`)
+  ksu_handoff = true   # KernelSU handoff route (`cve99491_ksu`)
 }
 ```
 
-`diting` is an optional top-level engine declaration, not part of the derived
+`cve99491` is an optional top-level engine declaration, not part of the derived
 `ghostlock`/`dirtyfrag`/`module`/`timer` ladder: it never enters `pipeline_order`
 or `requires_w1`, and it is not sent to a native backend. Absent or `null` means
 disabled. When present as an object it must carry **exactly** the two boolean
 keys `rootserver` and `ksu_handoff`; a missing, unknown, or non-boolean key is
 an import error. Each `true` flag exposes its explicit route candidate
-(`diting` or `diting_ksu`) only when the bounded profile release is emitted by
+(`cve99491` or `cve99491_ksu`) only when the bounded profile release is emitted by
 the app: the target is the exact release
 `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348`. Other releases never offer
-Diting even if an external profile carries the block. Selection is by release
-verbatim, never by device name or the `devices` map; no `diting`/`garnet`
+Garnet/Diting even if an external profile carries the block. Selection is by release
+verbatim, never by device name or the `devices` map; no `garnet`/`diting`
 device entry is added to the bundled profile (`devices = null`).
 
-The block is a declaration only: Diting's exploit constants and fixed
+The block is a declaration only: Garnet/Diting's exploit constants and fixed
 parameters stay inside its binary. Manager discovery, KernelSU manager APK
 extraction (`libksud.so` and the matching `<kmi>_kernelsu.ko`) and temporary
 run-directory lifecycle remain app-side and are not profile keys. The release
-symbol table ships as a fixed-hash asset, never as a manager payload.
+symbol table ships as a release asset checked for existence and non-empty
+bytes, never as a manager payload.
 
 ## 6. Validation and feedback
 

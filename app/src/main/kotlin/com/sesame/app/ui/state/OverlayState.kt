@@ -33,5 +33,5 @@ data class OverlayState(
     val stridePicker: StridePickerUiState? = null,
     val carrierPicker: CarrierPickerUiState? = null,
     /** True while a rootserver command or stop round-trip is in flight. */
-    val ditingBusy: Boolean = false,
+    val cve99491Busy: Boolean = false,
 )

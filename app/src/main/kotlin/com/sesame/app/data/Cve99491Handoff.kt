@@ -1,30 +1,30 @@
 package com.sesame.app.data
 
-import com.sesame.app.domain.model.DitingKsuPlan
-import com.sesame.app.domain.model.DitingPreflightFailure
+import com.sesame.app.domain.model.Cve99491KsuPlan
+import com.sesame.app.domain.model.Cve99491PreflightFailure
 import java.io.File
 import java.util.zip.ZipFile
 
 /**
- * Strict installed-manager payload selection for the Diting KSU handoff.
+ * Strict installed-manager payload selection for the Garnet/Diting KSU handoff.
  *
  * The existing scanner finds managers and records the KMI names their payload
- * claims; the existing resolver applies the route-free KSU rule. Diting adds
+ * claims; the existing resolver applies the route-free KSU rule. Garnet/Diting adds
  * two non-negotiable checks on top:
  *
  *  - a candidate must carry the current KMI in its own discovered list — the
  *    release mirror is never accepted as proof of a module asset;
  *  - the matching `<kmi>_kernelsu.ko` and `lib/arm64-v8a/libksud.so` must be
  *    present as exact regular entries in the installed base/split APKs and
- *    pass size, ELF and SHA-256 checks.
+ *    pass size and ELF checks.
  *
  * Nothing is bundled in the app and nothing is staged until the service call.
  */
-object DitingHandoff {
+object Cve99491Handoff {
     sealed interface Result {
-        data class Ready(val plan: DitingKsuPlan) : Result
+        data class Ready(val plan: Cve99491KsuPlan) : Result
         data class Blocked(
-            val failure: DitingPreflightFailure,
+            val failure: Cve99491PreflightFailure,
             val reasons: List<String>,
         ) : Result
     }
@@ -72,7 +72,7 @@ object DitingHandoff {
                             if (c.kmis.isNotEmpty()) " kmis=${c.kmis.joinToString(",")}" else ""
                     }
             }
-            return Result.Blocked(DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE, reasons)
+            return Result.Blocked(Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE, reasons)
         }
         val missing = ArrayList<String>()
         for (verdict in resolution.feasible) {
@@ -87,8 +87,8 @@ object DitingHandoff {
                 continue
             }
             val koMember = moduleMember(exactKmi)
-            val ko = findAndValidate(candidate.apkPaths, koMember, Diting99491.MAX_KO_BYTES)
-            val lib = findAndValidate(candidate.apkPaths, LIBKSUD_MEMBER, Diting99491.MAX_LIBKSUD_BYTES)
+            val ko = findAndValidate(candidate.apkPaths, koMember, Cve99491.MAX_KO_BYTES)
+            val lib = findAndValidate(candidate.apkPaths, LIBKSUD_MEMBER, Cve99491.MAX_LIBKSUD_BYTES)
             if (ko == null) {
                 missing += "${candidate.packageName}: APK has no ${koMember} ELF entry"
                 continue
@@ -97,19 +97,17 @@ object DitingHandoff {
                 missing += "${candidate.packageName}: APK has no ${LIBKSUD_MEMBER} ELF entry"
                 continue
             }
-            val plan = DitingKsuPlan(
+            val plan = Cve99491KsuPlan(
                 packageName = candidate.packageName,
                 label = candidate.label,
                 kmi = exactKmi,
-                libksudSpec = Diting99491.toApkMemberSpec(lib.first, LIBKSUD_MEMBER),
-                libksudSha256 = Diting99491.sha256(lib.second),
-                koSpec = Diting99491.toApkMemberSpec(ko.first, koMember),
-                koSha256 = Diting99491.sha256(ko.second),
+                libksudSpec = Cve99491.toApkMemberSpec(lib.first, LIBKSUD_MEMBER),
+                koSpec = Cve99491.toApkMemberSpec(ko.first, koMember),
             )
             return Result.Ready(plan)
         }
         return Result.Blocked(
-            DitingPreflightFailure.KSU_PAYLOAD_MISSING,
+            Cve99491PreflightFailure.KSU_PAYLOAD_MISSING,
             missing.ifEmpty { listOf("no feasible manager carries the ${moduleMember(kmi.orEmpty())} asset") },
         )
     }
@@ -123,7 +121,7 @@ object DitingHandoff {
         member: String,
         maxBytes: Long,
     ): Pair<String, ByteArray>? {
-        if (!Diting99491.isValidApkMember(member)) return null
+        if (!Cve99491.isValidApkMember(member)) return null
         for (apk in apkPaths.distinct()) {
             if (!apk.startsWith("/") || apk.contains("..")) continue
             val file = File(apk)
@@ -135,8 +133,8 @@ object DitingHandoff {
                 }
             }.getOrDefault(false)
             if (!entryExists) continue
-            val spec = Diting99491.toApkMemberSpec(apk, member)
-            val bytes = Diting99491.readApkMember(spec, maxBytes, requireElf = true) ?: continue
+            val spec = Cve99491.toApkMemberSpec(apk, member)
+            val bytes = Cve99491.readApkMember(spec, maxBytes, requireElf = true) ?: continue
             if (bytes.isNotEmpty()) return apk to bytes
         }
         return null

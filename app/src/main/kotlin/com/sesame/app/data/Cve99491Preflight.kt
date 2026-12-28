@@ -1,13 +1,13 @@
 package com.sesame.app.data
 
-import com.sesame.app.domain.model.DitingKsuPlan
-import com.sesame.app.domain.model.DitingPreflightFailure
-import com.sesame.app.domain.model.DitingPreflightResult
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491KsuPlan
+import com.sesame.app.domain.model.Cve99491PreflightFailure
+import com.sesame.app.domain.model.Cve99491PreflightResult
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.ProfileConfig
 
-/** The shell-side facts the Diting preflight reads through the UserService. */
-data class DitingShellFacts(
+/** The shell-side facts the Garnet/Diting preflight reads through the UserService. */
+data class Cve99491ShellFacts(
     val uid: Int = -1,
     val context: String = "",
     val enforcing: Boolean? = null,
@@ -30,7 +30,7 @@ data class DitingShellFacts(
         const val KEY_KSU_LOADED = "ksu_loaded"
         const val KEY_KSU_DETAIL = "ksu_detail"
 
-        fun encode(facts: DitingShellFacts): Array<String> = arrayOf(
+        fun encode(facts: Cve99491ShellFacts): Array<String> = arrayOf(
             "$KEY_UID=${facts.uid}",
             "$KEY_CONTEXT=${facts.context.sanitizeLine()}",
             "$KEY_ENFORCING=${facts.enforcing?.let { if (it) "1" else "0" } ?: "unknown"}",
@@ -42,7 +42,7 @@ data class DitingShellFacts(
             "$KEY_KSU_DETAIL=${facts.ksuDetail.sanitizeLine()}",
         )
 
-        fun decode(lines: Array<String>): DitingShellFacts? {
+        fun decode(lines: Array<String>): Cve99491ShellFacts? {
             val map = HashMap<String, String>()
             for (raw in lines) {
                 val at = raw.indexOf('=')
@@ -50,7 +50,7 @@ data class DitingShellFacts(
                 map[raw.substring(0, at)] = raw.substring(at + 1)
             }
             if (map.isEmpty()) return null
-            return DitingShellFacts(
+            return Cve99491ShellFacts(
                 uid = map[KEY_UID]?.toIntOrNull() ?: -1,
                 context = map[KEY_CONTEXT].orEmpty(),
                 enforcing = when (map[KEY_ENFORCING]) {
@@ -77,12 +77,12 @@ data class DitingShellFacts(
 }
 
 /**
- * Pure Diting preflight. Release and profile gating come first; the shell
+ * Pure Garnet/Diting preflight. Release and profile gating come first; the shell
  * facts only matter for the exact release. KSU adds the not-loaded check,
  * symbol asset validation and an actually extracted manager payload plan.
  * Native/timer preflight is untouched.
  */
-object DitingPreflight {
+object Cve99491Preflight {
     const val MIN_UPTIME_SECONDS = 60L
     const val SHELL_UID = 2000
     const val SHELL_DOMAIN = "u:r:shell:s0"
@@ -90,45 +90,45 @@ object DitingPreflight {
     fun evaluate(
         deviceRelease: String,
         config: ProfileConfig?,
-        variant: DitingVariant,
-        facts: DitingShellFacts?,
-        symsSha256: String?,
-        ksuPlan: DitingKsuPlan? = null,
-        ksuFailure: DitingPreflightFailure? = null,
+        variant: Cve99491Variant,
+        facts: Cve99491ShellFacts?,
+        symsAssetAvailable: Boolean = false,
+        ksuPlan: Cve99491KsuPlan? = null,
+        ksuFailure: Cve99491PreflightFailure? = null,
         ksuReasons: List<String> = emptyList(),
         appList: String? = null,
-    ): DitingPreflightResult {
-        if (!Diting99491.releaseMatches(deviceRelease)) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.RELEASE_MISMATCH,
+    ): Cve99491PreflightResult {
+        if (!Cve99491.releaseMatches(deviceRelease)) {
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.RELEASE_MISMATCH,
                 listOf(
-                    "device release $deviceRelease is not ${Diting99491.RELEASE}",
+                    "device release $deviceRelease is not ${Cve99491.RELEASE}",
                 ),
             )
         }
-        if (config == null || !config.hasProfile || config.release != Diting99491.RELEASE) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.ROUTE_NOT_DECLARED,
-                listOf("no profile for the exact Diting release ${Diting99491.RELEASE}"),
+        if (config == null || !config.hasProfile || config.release != Cve99491.RELEASE) {
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.ROUTE_NOT_DECLARED,
+                listOf("no profile for the exact Garnet/Diting release ${Cve99491.RELEASE}"),
             )
         }
-        if (!Diting99491.assetDeclared(config, variant)) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.ROUTE_NOT_DECLARED,
+        if (!Cve99491.assetDeclared(config, variant)) {
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.ROUTE_NOT_DECLARED,
                 listOf(
-                    "profile does not declare diting.${variant.blockFlag} for ${variant.route}",
+                    "profile does not declare cve99491.${variant.blockFlag} for ${variant.route}",
                 ),
             )
         }
         if (facts == null) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.SHIZUKU_NOT_READY,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.SHIZUKU_NOT_READY,
                 listOf("Shizuku shell facts are unavailable"),
             )
         }
         if (facts.uid != SHELL_UID || facts.context != SHELL_DOMAIN) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.SHELL_ENVIRONMENT_INVALID,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.SHELL_ENVIRONMENT_INVALID,
                 listOf(
                     "shell uid=${facts.uid} context=${facts.context.ifEmpty { "?" }}; " +
                         "expected uid=$SHELL_UID context=$SHELL_DOMAIN",
@@ -136,41 +136,41 @@ object DitingPreflight {
             )
         }
         if (facts.enforcing != true) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.SELINUX_NOT_ENFORCING,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.SELINUX_NOT_ENFORCING,
                 listOf("SELinux enforcing=${facts.enforcing ?: "unreadable"}"),
             )
         }
         val uptime = facts.uptimeSeconds
         if (uptime == null || uptime < MIN_UPTIME_SECONDS) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.UPTIME_TOO_LOW,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.UPTIME_TOO_LOW,
                 listOf("uptime=${uptime ?: "unreadable"}s; need >= ${MIN_UPTIME_SECONDS}s"),
             )
         }
         if (facts.bootId.isBlank()) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.BOOT_ID_UNREADABLE,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.BOOT_ID_UNREADABLE,
                 listOf("boot_id is empty"),
             )
         }
         if (!facts.tracefsOk) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.TRACEFS_DENIED,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.TRACEFS_DENIED,
                 listOf("tracefs: ${facts.tracefsDetail.ifEmpty { "denied" }}"),
             )
         }
         if (!facts.uhidPresent) {
-            return DitingPreflightResult.Blocked(
-                DitingPreflightFailure.UHID_MISSING,
+            return Cve99491PreflightResult.Blocked(
+                Cve99491PreflightFailure.UHID_MISSING,
                 listOf("/dev/uhid is unavailable"),
             )
         }
-        if (variant == DitingVariant.KSU_HANDOFF) {
-            if (symsSha256 != Diting99491.SYMS_SHA256) {
-                return DitingPreflightResult.Blocked(
-                    DitingPreflightFailure.SYMS_ASSET_INVALID,
-                    listOf("bundled symbol asset SHA-256 mismatch or missing"),
+        if (variant == Cve99491Variant.KSU_HANDOFF) {
+            if (!symsAssetAvailable) {
+                return Cve99491PreflightResult.Blocked(
+                    Cve99491PreflightFailure.SYMS_ASSET_INVALID,
+                    listOf("bundled symbol asset is missing or unreadable"),
                 )
             }
             if (facts.ksuLoaded != false) {
@@ -178,25 +178,25 @@ object DitingPreflight {
                     true -> "kernelsu module is already loaded"
                     else -> "cannot verify kernelsu is not loaded: ${facts.ksuDetail}"
                 }
-                return DitingPreflightResult.Blocked(
-                    DitingPreflightFailure.KSU_ALREADY_LOADED,
+                return Cve99491PreflightResult.Blocked(
+                    Cve99491PreflightFailure.KSU_ALREADY_LOADED,
                     listOf(detail),
                 )
             }
             if (ksuFailure != null) {
-                return DitingPreflightResult.Blocked(
+                return Cve99491PreflightResult.Blocked(
                     ksuFailure,
                     ksuReasons.ifEmpty { listOf("KSU manager/payload is unavailable") },
                 )
             }
             if (ksuPlan == null) {
-                return DitingPreflightResult.Blocked(
-                    DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE,
+                return Cve99491PreflightResult.Blocked(
+                    Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE,
                     listOf("no feasible installed KernelSU manager with payload"),
                 )
             }
         }
-        return DitingPreflightResult.Passed(
+        return Cve99491PreflightResult.Passed(
             variant = variant,
             bootId = facts.bootId,
             shellId = "uid=${facts.uid}",
@@ -206,32 +206,32 @@ object DitingPreflight {
         )
     }
 
-    fun failureMessage(failure: DitingPreflightFailure): String = when (failure) {
-        DitingPreflightFailure.RELEASE_MISMATCH ->
-            "device release is not the exact Diting release"
-        DitingPreflightFailure.ROUTE_NOT_DECLARED ->
-            "the profile does not declare this Diting variant"
-        DitingPreflightFailure.SHIZUKU_NOT_READY ->
+    fun failureMessage(failure: Cve99491PreflightFailure): String = when (failure) {
+        Cve99491PreflightFailure.RELEASE_MISMATCH ->
+            "device release is not the exact Garnet/Diting release"
+        Cve99491PreflightFailure.ROUTE_NOT_DECLARED ->
+            "the profile does not declare this Garnet/Diting variant"
+        Cve99491PreflightFailure.SHIZUKU_NOT_READY ->
             "Shizuku shell is not ready"
-        DitingPreflightFailure.SHELL_ENVIRONMENT_INVALID ->
+        Cve99491PreflightFailure.SHELL_ENVIRONMENT_INVALID ->
             "Shizuku service is not uid 2000 in u:r:shell:s0"
-        DitingPreflightFailure.SELINUX_NOT_ENFORCING ->
+        Cve99491PreflightFailure.SELINUX_NOT_ENFORCING ->
             "SELinux is not Enforcing"
-        DitingPreflightFailure.UPTIME_TOO_LOW ->
+        Cve99491PreflightFailure.UPTIME_TOO_LOW ->
             "uptime is below 60 seconds"
-        DitingPreflightFailure.BOOT_ID_UNREADABLE ->
+        Cve99491PreflightFailure.BOOT_ID_UNREADABLE ->
             "boot_id is unreadable"
-        DitingPreflightFailure.TRACEFS_DENIED ->
+        Cve99491PreflightFailure.TRACEFS_DENIED ->
             "tracefs trigger/tracing/raw access denied"
-        DitingPreflightFailure.UHID_MISSING ->
+        Cve99491PreflightFailure.UHID_MISSING ->
             "/dev/uhid is missing"
-        DitingPreflightFailure.KSU_ALREADY_LOADED ->
+        Cve99491PreflightFailure.KSU_ALREADY_LOADED ->
             "KernelSU is already loaded or its state cannot be verified"
-        DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE ->
+        Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE ->
             "no viable installed KernelSU manager for the current KMI"
-        DitingPreflightFailure.KSU_PAYLOAD_MISSING ->
+        Cve99491PreflightFailure.KSU_PAYLOAD_MISSING ->
             "installed manager APK lacks the matching kernelsu.ko/libksud.so"
-        DitingPreflightFailure.SYMS_ASSET_INVALID ->
-            "bundled Diting symbol asset failed SHA-256 validation"
+        Cve99491PreflightFailure.SYMS_ASSET_INVALID ->
+            "bundled CVE-2026-99491 symbol asset is missing or unreadable"
     }
 }

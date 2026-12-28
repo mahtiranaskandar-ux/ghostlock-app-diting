@@ -9,11 +9,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
- * Small, strict file primitives for the Diting run directory. Every open is
+ * Small, strict file primitives for the Garnet/Diting run directory. Every open is
  * O_NOFOLLOW + O_CLOEXEC and every opened descriptor is fstat-checked to be a
  * regular file owned by this shell process. Sizes and modes are fixed.
  */
-internal object DitingServiceFs {
+internal object Cve99491ServiceFs {
     fun isRegular(st: StructStat): Boolean =
         (st.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG
 
@@ -44,7 +44,7 @@ internal object DitingServiceFs {
     }
 
     fun createDirExact(path: File, mode: Int): Boolean = try {
-        if (DitingServiceFs.lstatOrNull(path.path) != null) return false
+        if (Cve99491ServiceFs.lstatOrNull(path.path) != null) return false
         Os.mkdir(path.path, mode)
         Os.chmod(path.path, mode)
         val st = Os.lstat(path.path)
@@ -217,7 +217,7 @@ internal object DitingServiceFs {
     fun hasOwnedMarker(dir: File, markerHeader: String, uid: Int = Process.myUid()): Boolean {
         val st = lstatOrNull(dir.path) ?: return false
         if (!isDir(st) || st.st_uid != uid) return false
-        val markerPath = File(dir, ".diting-run").path
+        val markerPath = File(dir, ".cve99491-run").path
         val mst = lstatOrNull(markerPath) ?: return false
         if (!isRegular(mst) || mst.st_uid != uid) return false
         val text = readText(markerPath, 1024, uid = uid) ?: return false

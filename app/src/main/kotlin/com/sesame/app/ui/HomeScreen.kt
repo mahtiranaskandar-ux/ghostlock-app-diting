@@ -31,8 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sesame.app.R
 import com.sesame.app.data.profile.RouteCarriers
-import com.sesame.app.domain.model.DitingPhase
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491Phase
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.ShizukuStatus
 import com.sesame.app.ui.state.HomeActions
 import com.sesame.app.ui.state.OverlayState
@@ -121,9 +121,9 @@ internal fun HomeScreen(
             /* Garnet/Diting session card: appears once a run started or is
              * active; carries only the direct-argv command and stop actions,
              * never tuning controls. */
-            if (state.diting.phase != DitingPhase.IDLE) {
+            if (state.cve99491.phase != Cve99491Phase.IDLE) {
                 Spacer(Modifier.height(12.dp))
-                DitingSessionCard(state, overlay, actions)
+                Cve99491SessionCard(state, overlay, actions)
             }
             Spacer(Modifier.height(12.dp))
             Card(
@@ -207,14 +207,14 @@ private fun statusCopy(state: SessionState, status: SupportStatus): StatusCopy {
      * which link is missing instead of offering a doomed tap. */
     val routeName = state.support.selectedRoute ?: state.support.route?.takeIf { it.isNotBlank() }
     val routeCandidate = state.support.routeCandidates.firstOrNull { it.name == routeName }
-    val routeDiting = DitingVariant.ofRoute(routeName)
+    val routeCve99491 = Cve99491Variant.ofRoute(routeName)
     val route = when {
         module != null -> stringResource(R.string.module_chain_label)
         routeName == null -> null
         routeCandidate?.isTimer == true ->
             stringResource(R.string.route_choice_timer_label, routeName)
-        routeCandidate?.isDiting == true && routeDiting != null ->
-            ditingVariantLabel(routeDiting)
+        routeCandidate?.isCve99491 == true && routeCve99491 != null ->
+            cve99491VariantLabel(routeCve99491)
         else -> routeName
     }
     val magisk = module?.let {
@@ -386,9 +386,9 @@ private fun routeMatrixSummary(state: SessionState): String {
     if (selected != null && candidate?.isTimer == true) {
         return stringResource(R.string.route_choice_timer_label, selected)
     }
-    val diting = DitingVariant.ofRoute(selected)
-    if (candidate?.isDiting == true && diting != null) {
-        return ditingVariantLabel(diting)
+    val cve99491 = Cve99491Variant.ofRoute(selected)
+    if (candidate?.isCve99491 == true && cve99491 != null) {
+        return cve99491VariantLabel(cve99491)
     }
     val syscall = selected ?: state.support.route.orEmpty()
     val carrier = state.support.selectedCarrier
@@ -410,66 +410,66 @@ private fun routeMatrixSummary(state: SessionState): String {
 }
 
 @Composable
-private fun DitingSessionCard(
+private fun Cve99491SessionCard(
     state: SessionState,
     overlay: OverlayState,
     actions: HomeActions,
 ) {
-    val diting = state.diting
-    val variant = diting.variant ?: DitingVariant.ofRoute(state.support.selectedRoute)
-    val busy = overlay.ditingBusy || state.run.running
+    val cve99491 = state.cve99491
+    val variant = cve99491.variant ?: Cve99491Variant.ofRoute(state.support.selectedRoute)
+    val busy = overlay.cve99491Busy || state.run.running
     Card(
         modifier = Modifier.fillMaxWidth(),
         insideMargin = PaddingValues(16.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = stringResource(R.string.diting_card_title),
+                text = stringResource(R.string.cve99491_card_title),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             if (variant != null) {
                 Text(
-                    text = ditingVariantLabel(variant),
+                    text = cve99491VariantLabel(variant),
                     fontSize = 16.sp,
                 )
             }
-            val statusText = when (diting.phase) {
-                DitingPhase.STARTING -> stringResource(R.string.diting_status_starting)
-                DitingPhase.ROOT_ACTIVE -> stringResource(R.string.diting_status_root_active)
-                DitingPhase.HANDOFF_DONE -> stringResource(R.string.diting_status_handoff_done)
-                DitingPhase.STOPPING -> stringResource(R.string.diting_status_stopping)
-                DitingPhase.NEEDS_REBOOT -> stringResource(R.string.diting_status_needs_reboot)
-                DitingPhase.FAILED -> stringResource(R.string.diting_status_failed)
-                DitingPhase.IDLE, DitingPhase.RUNNING -> diting.message
+            val statusText = when (cve99491.phase) {
+                Cve99491Phase.STARTING -> stringResource(R.string.cve99491_status_starting)
+                Cve99491Phase.ROOT_ACTIVE -> stringResource(R.string.cve99491_status_root_active)
+                Cve99491Phase.HANDOFF_DONE -> stringResource(R.string.cve99491_status_handoff_done)
+                Cve99491Phase.STOPPING -> stringResource(R.string.cve99491_status_stopping)
+                Cve99491Phase.NEEDS_REBOOT -> stringResource(R.string.cve99491_status_needs_reboot)
+                Cve99491Phase.FAILED -> stringResource(R.string.cve99491_status_failed)
+                Cve99491Phase.IDLE, Cve99491Phase.RUNNING -> cve99491.message
             }
             Text(
-                text = if (diting.message.isNotBlank() && diting.phase != DitingPhase.IDLE) {
-                    diting.message
+                text = if (cve99491.message.isNotBlank() && cve99491.phase != Cve99491Phase.IDLE) {
+                    cve99491.message
                 } else {
                     statusText
                 },
                 fontSize = 13.sp,
                 color = secondaryText(),
             )
-            if (diting.rootActive) {
+            if (cve99491.rootActive) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (diting.canRunCommand) {
+                    if (cve99491.canRunCommand) {
                         TextButton(
-                            text = stringResource(R.string.diting_action_command),
+                            text = stringResource(R.string.cve99491_action_command),
                             enabled = !busy,
                             colors = ButtonDefaults.textButtonColorsPrimary(),
-                            onClick = actions::openDitingCommand,
+                            onClick = actions::openCve99491Command,
                         )
                     }
                     TextButton(
-                        text = stringResource(R.string.diting_action_stop),
+                        text = stringResource(R.string.cve99491_action_stop),
                         enabled = !busy,
-                        onClick = actions::stopDiting,
+                        onClick = actions::stopCve99491,
                     )
                 }
             }

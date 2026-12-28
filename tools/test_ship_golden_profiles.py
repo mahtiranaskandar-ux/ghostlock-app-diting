@@ -162,38 +162,38 @@ class ShipVerifierCallersTest(unittest.TestCase):
         self.assertIn("kernel.symbols.init_task", stderr)
 
 
-class DitingBlockPolicyTest(unittest.TestCase):
-    """The optional Diting block is injected on the one bounded release only."""
+class Cve99491BlockPolicyTest(unittest.TestCase):
+    """The optional CVE-2026-99491 block is injected on the one bounded release only."""
 
     def test_compose_document_injects_only_target_release(self):
         base = {"release": "x", "options": {"document": {"release": "x", "kernel": {}}}}
-        target = dict(base, release=ship.DITING_RELEASE)
-        self.assertNotIn("diting", ship.compose_document(base))
+        target = dict(base, release=ship.CVE99491_RELEASE)
+        self.assertNotIn("cve99491", ship.compose_document(base))
         self.assertEqual(
-            ship.compose_document(target)["diting"], ship.DITING_BLOCK
+            ship.compose_document(target)["cve99491"], ship.CVE99491_BLOCK
         )
 
     def test_policy_requires_block_only_on_target_and_no_device_keys(self):
-        tmp = tempfile.mkdtemp(prefix="diting-policy-")
+        tmp = tempfile.mkdtemp(prefix="cve99491-policy-")
         try:
             def asset(release, body):
                 open(os.path.join(tmp, release + ".conf"), "w", encoding="utf-8").write(
                     'release = "%s"\nkernel {}\n%s\n' % (release, body)
                 )
-            asset(ship.DITING_RELEASE, "devices = null\nditing { rootserver = true, ksu_handoff = true }")
+            asset(ship.CVE99491_RELEASE, "devices = null\ncve99491 { rootserver = true, ksu_handoff = true }")
             asset("5.10.999-other", "devices = null")
-            self.assertEqual(ship.diting_block_problems(tmp), [])
+            self.assertEqual(ship.cve99491_block_problems(tmp), [])
 
-            asset("5.10.999-other", "devices = null\nditing { rootserver = true, ksu_handoff = false }")
-            problems = ship.diting_block_problems(tmp)
+            asset("5.10.999-other", "devices = null\ncve99491 { rootserver = true, ksu_handoff = false }")
+            problems = ship.cve99491_block_problems(tmp)
             self.assertTrue(any("only allowed" in problem for problem in problems), problems)
 
-            asset(ship.DITING_RELEASE, "devices { diting { phys { load = null, offset = null } } }\nditing { rootserver = true, ksu_handoff = true }")
-            problems = ship.diting_block_problems(tmp)
+            asset(ship.CVE99491_RELEASE, "devices { diting { phys { load = null, offset = null } } }\ncve99491 { rootserver = true, ksu_handoff = true }")
+            problems = ship.cve99491_block_problems(tmp)
             self.assertTrue(any("devices = null" in problem for problem in problems), problems)
 
-            asset(ship.DITING_RELEASE, "devices = null\nditing { rootserver = true }")
-            problems = ship.diting_block_problems(tmp)
+            asset(ship.CVE99491_RELEASE, "devices = null\ncve99491 { rootserver = true }")
+            problems = ship.cve99491_block_problems(tmp)
             self.assertTrue(any("malformed" in problem for problem in problems), problems)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

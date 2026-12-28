@@ -48,7 +48,7 @@ import com.sesame.app.R
 import com.sesame.app.data.profile.LockSources
 import com.sesame.app.data.profile.RouteCarriers
 import com.sesame.app.data.profile.Timer98260
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.LockState
 import com.sesame.app.ui.state.OverlayActions
 import com.sesame.app.ui.state.SessionState
@@ -92,16 +92,16 @@ internal fun RouteMatrixContent(
     val support = state.support
     val nativeRoutes = support.routeCandidates.filter { it.isNative }
     val timerCandidate = support.routeCandidates.firstOrNull { it.isTimer }
-    val ditingCandidates = listOf(
-        DitingVariant.ROOTSERVER,
-        DitingVariant.KSU_HANDOFF,
+    val cve99491Candidates = listOf(
+        Cve99491Variant.ROOTSERVER,
+        Cve99491Variant.KSU_HANDOFF,
     ).mapNotNull { variant ->
-        support.routeCandidates.firstOrNull { it.name == variant.route && it.isDiting }
+        support.routeCandidates.firstOrNull { it.name == variant.route && it.isCve99491 }
     }
     val currentIsTimer = support.selectedRoute != null &&
         support.routeCandidates.firstOrNull { it.name == support.selectedRoute }?.isTimer == true
-    val currentDitingRoute = support.selectedRoute?.takeIf { name ->
-        ditingCandidates.any { it.name == name }
+    val currentCve99491Route = support.selectedRoute?.takeIf { name ->
+        cve99491Candidates.any { it.name == name }
     }
 
     fun carriersOf(syscall: String?): List<String> =
@@ -132,7 +132,7 @@ internal fun RouteMatrixContent(
             RouteMatrixDraft(
                 backend = when {
                     currentIsTimer -> Timer98260.BLOCK_KEY
-                    currentDitingRoute != null -> currentDitingRoute
+                    currentCve99491Route != null -> currentCve99491Route
                     else -> GhostLockBackend
                 },
                 syscall = initialSyscall,
@@ -146,7 +146,7 @@ internal fun RouteMatrixContent(
     }
 
     Column(Modifier.fillMaxWidth()) {
-        val ditingSelected = DitingVariant.ofRoute(draft.backend) != null
+        val cve99491Selected = Cve99491Variant.ofRoute(draft.backend) != null
         BackendCard(
             selected = draft.backend == GhostLockBackend,
             onClick = { draft = draft.copy(backend = GhostLockBackend) },
@@ -187,8 +187,8 @@ internal fun RouteMatrixContent(
                 )
                 /* A Garnet/Diting pick has no tuning fields in this sheet;
                  * keep the draft's native choices untouched but hide the
-                 * native-only rows while a Diting card is selected. */
-                if (!ditingSelected) {
+                 * native-only rows while a Garnet/Diting card is selected. */
+                if (!cve99491Selected) {
                     FoldedRow(
                         label = stringResource(R.string.carrier_choice_title),
                         options = carriersOf(draft.syscall).map { it to carrierLabel(it) },
@@ -250,8 +250,8 @@ internal fun RouteMatrixContent(
 
         /* Garnet/Diting cards carry no tuning fields: the service runs the
          * fixed validated argv, so this sheet only selects the route. */
-        ditingCandidates.forEach { candidate ->
-            val variant = DitingVariant.ofRoute(candidate.name) ?: return@forEach
+        cve99491Candidates.forEach { candidate ->
+            val variant = Cve99491Variant.ofRoute(candidate.name) ?: return@forEach
             Spacer(Modifier.height(12.dp))
             BackendCard(
                 selected = draft.backend == candidate.name,
@@ -259,7 +259,7 @@ internal fun RouteMatrixContent(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = ditingVariantLabel(variant),
+                        text = cve99491VariantLabel(variant),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
@@ -267,7 +267,7 @@ internal fun RouteMatrixContent(
                     if (draft.backend == candidate.name) CurrentMarker()
                 }
                 Text(
-                    text = ditingVariantSummary(variant),
+                    text = cve99491VariantSummary(variant),
                     fontSize = 13.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.padding(top = 4.dp),

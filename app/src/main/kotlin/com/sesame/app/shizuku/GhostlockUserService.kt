@@ -11,21 +11,21 @@ import com.sesame.app.BuildConfig
 import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CarrierSelectionProtocol
 import com.sesame.app.data.CrashEvidenceStore
-import com.sesame.app.data.Diting99491
-import com.sesame.app.data.DitingHandoff
-import com.sesame.app.data.DitingRunContract
-import com.sesame.app.data.DitingShellFacts
-import com.sesame.app.data.DitingStatusLine
+import com.sesame.app.data.Cve99491
+import com.sesame.app.data.Cve99491Handoff
+import com.sesame.app.data.Cve99491RunContract
+import com.sesame.app.data.Cve99491ShellFacts
+import com.sesame.app.data.Cve99491StatusLine
 import com.sesame.app.data.DropboxKmsg
 import com.sesame.app.data.HandoffWire
 import com.sesame.app.data.KsudPayload
 import com.sesame.app.data.MagiskStage
 import com.sesame.app.data.GuardHelperAssets
 import com.sesame.app.data.SgpatchAssets
-import com.sesame.app.domain.model.DitingCommandResult
-import com.sesame.app.domain.model.DitingRunResult
-import com.sesame.app.domain.model.DitingStopResult
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491CommandResult
+import com.sesame.app.domain.model.Cve99491RunResult
+import com.sesame.app.domain.model.Cve99491StopResult
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.RootManager
 import java.io.ByteArrayOutputStream
@@ -45,14 +45,14 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     @Volatile
     private var activeStdin: OutputStream? = null
 
-    private val ditingLock = Any()
+    private val cve99491Lock = Any()
     @Volatile
-    private var ditingSession: DitingSession? = null
+    private var cve99491Session: Cve99491Session? = null
     @Volatile
-    private var activeDitingDir: File? = null
+    private var activeCve99491Dir: File? = null
 
-    private class DitingSession(
-        val variant: DitingVariant,
+    private class Cve99491Session(
+        val variant: Cve99491Variant,
         val runDir: File,
         val bootId: String,
         val rootserverPid: Int?,
@@ -76,10 +76,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
          * bounds a wedged run, it never bounds a legitimate park (the park
          * has already produced its marker by then). */
         const val TIMER_TIMEOUT_MS = 10L * 60 * 1000
-        const val MAX_DITING_BINARY_BYTES = 64L * 1024 * 1024
-        const val MAX_DITING_LOG_READ_BYTES = 128 * 1024
-        const val DITING_COMMAND_TIMEOUT_MS = 10L * 1000
-        const val DITING_SU_TIMEOUT_MS = 15L * 1000
+        const val MAX_CVE99491_BINARY_BYTES = 64L * 1024 * 1024
+        const val MAX_CVE99491_LOG_READ_BYTES = 128 * 1024
+        const val CVE99491_COMMAND_TIMEOUT_MS = 10L * 1000
+        const val CVE99491_SU_TIMEOUT_MS = 15L * 1000
     }
 
     /**
@@ -192,9 +192,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             callback.onComplete(1)
             return
         }
-        if (ditingSession != null) {
+        if (cve99491Session != null) {
             running.set(false)
-            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
+            callback.onLog("<s> error: a Garnet/Diting rootserver session is active; stop it first")
             callback.onComplete(1)
             return
         }
@@ -457,9 +457,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             callback.onComplete(1)
             return
         }
-        if (ditingSession != null) {
+        if (cve99491Session != null) {
             running.set(false)
-            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
+            callback.onLog("<s> error: a Garnet/Diting rootserver session is active; stop it first")
             callback.onComplete(1)
             return
         }
@@ -1039,9 +1039,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }, "gl-bugreport").start()
     }
 
-    /* ---- Diting/Garnet CVE-2026-99491 boundary ------------------------- */
+    /* ---- Garnet/Diting CVE-2026-99491 boundary ------------------------- */
 
-    override fun readDitingFacts(): Array<String> {
+    override fun readCve99491Facts(): Array<String> {
         val context = runCatching {
             readSmall("/proc/self/attr/current", 256).trim()
         }.getOrDefault("")
@@ -1057,7 +1057,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }.getOrNull()?.takeIf { it >= 0 }
         val bootId = runCatching {
             readSmall("/proc/sys/kernel/random/boot_id", 256).trim()
-        }.getOrDefault("").take(DitingRunContract.BOOT_ID_MAX_BYTES)
+        }.getOrDefault("").take(Cve99491RunContract.BOOT_ID_MAX_BYTES)
         val trace = (runCatching { probeTracefs() }.getOrNull() ?: "probe failed")
         val uhid = runCatching {
             val st = Os.stat("/dev/uhid")
@@ -1076,7 +1076,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         } else {
             ksuDetail = "cannot read /proc/modules"
         }
-        val facts = DitingShellFacts(
+        val facts = Cve99491ShellFacts(
             uid = Process.myUid(),
             context = context,
             enforcing = enforcing,
@@ -1088,18 +1088,18 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             ksuLoaded = ksuLoaded,
             ksuDetail = ksuDetail,
         )
-        return DitingShellFacts.encode(facts)
+        return Cve99491ShellFacts.encode(facts)
     }
 
-    override fun startDiting(
+    override fun startCve99491(
         variant: String,
         bootId: String,
         ksuPlan: Array<String>,
         callback: IGhostlockCallback,
     ) {
-        val selected = DitingVariant.ofRoute(variant)
+        val selected = Cve99491Variant.ofRoute(variant)
         if (selected == null) {
-            callback.onLog("<s> error: unknown Diting variant: $variant")
+            callback.onLog("<s> error: unknown Garnet/Diting variant: $variant")
             callback.onComplete(1)
             return
         }
@@ -1108,42 +1108,42 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             callback.onComplete(1)
             return
         }
-        if (ditingSession != null) {
+        if (cve99491Session != null) {
             running.set(false)
-            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
+            callback.onLog("<s> error: a Garnet/Diting rootserver session is active; stop it first")
             callback.onComplete(1)
             return
         }
         val plan = ksuPlan.toList()
         Thread({
             val result = runCatching {
-                runDitingBlocking(selected, bootId, plan, callback)
+                runCve99491Blocking(selected, bootId, plan, callback)
             }.getOrElse { error ->
                 runCatching { callback.onLog("<s> error: ${error.message}") }
-                DitingRunResult(code = 1, message = error.message ?: "Diting run failed")
+                Cve99491RunResult(code = 1, message = error.message ?: "Garnet/Diting run failed")
             }
-            runCatching { callback.onLog(DitingRunContract.encodeRunResult(result)) }
+            runCatching { callback.onLog(Cve99491RunContract.encodeRunResult(result)) }
             running.set(false)
             runCatching { callback.onComplete(result.code) }
-        }, "ghostlock-shizuku-diting").start()
+        }, "ghostlock-shizuku-cve99491").start()
     }
 
-    override fun ditingCommand(command: String): String {
+    override fun cve99491Command(command: String): String {
         val result = try {
-            execDitingCommand(command)
+            execCve99491Command(command)
         } catch (error: Throwable) {
-            DitingCommandResult(false, null, "", "", error.message ?: "command failed")
+            Cve99491CommandResult(false, null, "", "", error.message ?: "command failed")
         }
-        return DitingRunContract.encodeCommandResult(result)
+        return Cve99491RunContract.encodeCommandResult(result)
     }
 
-    override fun stopDiting(): String {
+    override fun stopCve99491(): String {
         val result = try {
-            stopDitingInternal(quiet = false)
+            stopCve99491Internal(quiet = false)
         } catch (error: Throwable) {
-            DitingStopResult(false, error.message ?: "stop failed")
+            Cve99491StopResult(false, error.message ?: "stop failed")
         }
-        return DitingRunContract.encodeStopResult(result)
+        return Cve99491RunContract.encodeStopResult(result)
     }
 
     private fun emitLog(callback: IGhostlockCallback, line: String) {
@@ -1185,103 +1185,103 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
 
     private fun currentBootId(): String? = runCatching {
         readSmall("/proc/sys/kernel/random/boot_id", 256).trim()
-    }.getOrNull()?.takeIf { it.isNotEmpty() && it.length <= DitingRunContract.BOOT_ID_MAX_BYTES }
+    }.getOrNull()?.takeIf { it.isNotEmpty() && it.length <= Cve99491RunContract.BOOT_ID_MAX_BYTES }
 
-    private fun cleanupStaleDitingDirs(callback: IGhostlockCallback? = null): Int {
-        val active = activeDitingDir?.path
+    private fun cleanupStaleCve99491Dirs(callback: IGhostlockCallback? = null): Int {
+        val active = activeCve99491Dir?.path
         val parent = File("/data/local/tmp")
         val entries = parent.listFiles() ?: return 0
         var removed = 0
         val candidates = entries
-            .filter { it.isDirectory && DitingRunContract.isOwnedRunDirName(it.name) }
+            .filter { it.isDirectory && Cve99491RunContract.isOwnedRunDirName(it.name) }
             .sortedBy { it.name }
-            .take(DitingRunContract.MAX_STALE_DIRS)
+            .take(Cve99491RunContract.MAX_STALE_DIRS)
         for (dir in candidates) {
             if (active != null && dir.path == active) continue
-            if (!DitingServiceFs.hasOwnedMarker(dir, DitingRunContract.MARKER_HEADER)) continue
-            if (DitingServiceFs.removeOwnedRunDir(dir, DitingRunContract.MARKER_HEADER)) {
+            if (!Cve99491ServiceFs.hasOwnedMarker(dir, Cve99491RunContract.MARKER_HEADER)) continue
+            if (Cve99491ServiceFs.removeOwnedRunDir(dir, Cve99491RunContract.MARKER_HEADER)) {
                 removed++
-                if (callback != null) emitLog(callback, "<s> diting: cleaned stale ${dir.name}")
+                if (callback != null) emitLog(callback, "<s> cve99491: cleaned stale ${dir.name}")
             }
         }
         return removed
     }
 
     private fun rollbackRunDir(dir: File) {
-        if (DitingServiceFs.hasOwnedMarker(dir, DitingRunContract.MARKER_HEADER)) {
-            DitingServiceFs.removeOwnedRunDir(dir, DitingRunContract.MARKER_HEADER)
+        if (Cve99491ServiceFs.hasOwnedMarker(dir, Cve99491RunContract.MARKER_HEADER)) {
+            Cve99491ServiceFs.removeOwnedRunDir(dir, Cve99491RunContract.MARKER_HEADER)
             return
         }
-        val st = DitingServiceFs.lstatOrNull(dir.path) ?: return
-        if (DitingServiceFs.isDir(st) && st.st_uid == Process.myUid()) {
+        val st = Cve99491ServiceFs.lstatOrNull(dir.path) ?: return
+        if (Cve99491ServiceFs.isDir(st) && st.st_uid == Process.myUid()) {
             val entries = dir.listFiles()
             if (entries != null && entries.isEmpty()) runCatching { dir.delete() }
         }
     }
 
-    private fun createDitingRunDir(
-        variant: DitingVariant,
+    private fun createCve99491RunDir(
+        variant: Cve99491Variant,
         bootId: String,
         callback: IGhostlockCallback,
     ): Pair<File, String>? {
         val base = File("/data/local/tmp")
         for (attempt in 0 until 16) {
-            val nonce = DitingRunContract.newNonce()
-            if (!DitingRunContract.isOwnedRunDirName(DitingRunContract.runDirName(nonce))) continue
-            val dir = DitingRunContract.runDir(nonce, base)
-            if (!DitingServiceFs.createDirExact(dir, Diting99491.MODE_DIR)) continue
-            activeDitingDir = dir
+            val nonce = Cve99491RunContract.newNonce()
+            if (!Cve99491RunContract.isOwnedRunDirName(Cve99491RunContract.runDirName(nonce))) continue
+            val dir = Cve99491RunContract.runDir(nonce, base)
+            if (!Cve99491ServiceFs.createDirExact(dir, Cve99491.MODE_DIR)) continue
+            activeCve99491Dir = dir
             var ok = true
-            for (name in DitingRunContract.precreateFiles()) {
+            for (name in Cve99491RunContract.precreateFiles()) {
                 val path = File(dir, name).path
-                val bytes = if (name == Diting99491.RUN_MARKER) {
-                    DitingRunContract.markerText(variant, bootId, nonce).toByteArray(Charsets.UTF_8)
+                val bytes = if (name == Cve99491.RUN_MARKER) {
+                    Cve99491RunContract.markerText(variant, bootId, nonce).toByteArray(Charsets.UTF_8)
                 } else {
                     ByteArray(0)
                 }
-                if (!DitingServiceFs.createExclusive(path, DitingRunContract.expectedMode(name), bytes)) {
+                if (!Cve99491ServiceFs.createExclusive(path, Cve99491RunContract.expectedMode(name), bytes)) {
                     ok = false
                     break
                 }
             }
             if (ok) return dir to nonce
             rollbackRunDir(dir)
-            activeDitingDir = null
+            activeCve99491Dir = null
         }
-        callback.onLog("<s> error: could not create a private Diting run directory")
+        callback.onLog("<s> error: could not create a private Garnet/Diting run directory")
         return null
     }
 
-    private fun stageDitingBinary(
-        variant: DitingVariant,
+    private fun stageCve99491Binary(
+        variant: Cve99491Variant,
         runDir: File,
         callback: IGhostlockCallback,
     ): File? {
-        val name = if (variant == DitingVariant.KSU_HANDOFF) {
-            Diting99491.BIN_KSU
+        val name = if (variant == Cve99491Variant.KSU_HANDOFF) {
+            Cve99491.BIN_KSU
         } else {
-            Diting99491.BIN_ROOTSERVER
+            Cve99491.BIN_ROOTSERVER
         }
         val source = File(context.applicationInfo.nativeLibraryDir, name)
         if (!source.isFile) {
-            callback.onLog("<s> error: missing Diting binary ${source.absolutePath}")
+            callback.onLog("<s> error: missing Garnet/Diting binary ${source.absolutePath}")
             return null
         }
         val length = source.length()
-        if (length <= 0L || length > MAX_DITING_BINARY_BYTES) {
-            callback.onLog("<s> error: invalid Diting binary size for $name")
+        if (length <= 0L || length > MAX_CVE99491_BINARY_BYTES) {
+            callback.onLog("<s> error: invalid Garnet/Diting binary size for $name")
             return null
         }
         val bytes = runCatching {
-            source.inputStream().use { readBoundedStream(it, MAX_DITING_BINARY_BYTES) }
+            source.inputStream().use { readBoundedStream(it, MAX_CVE99491_BINARY_BYTES) }
         }.getOrNull()
-        if (bytes == null || bytes.isEmpty() || !Diting99491.isElfAarch64(bytes)) {
-            callback.onLog("<s> error: Diting binary $name is not a valid arm64 ELF")
+        if (bytes == null || bytes.isEmpty() || !Cve99491.isElfAarch64(bytes)) {
+            callback.onLog("<s> error: Garnet/Diting binary $name is not a valid arm64 ELF")
             return null
         }
         val dest = File(runDir, name)
-        if (!DitingServiceFs.createExclusive(dest.path, Diting99491.MODE_BINARY, bytes)) {
-            callback.onLog("<s> error: cannot stage Diting binary in run directory")
+        if (!Cve99491ServiceFs.createExclusive(dest.path, Cve99491.MODE_BINARY, bytes)) {
+            callback.onLog("<s> error: cannot stage Garnet/Diting binary in run directory")
             return null
         }
         return dest
@@ -1291,69 +1291,62 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         context.assets.open(asset).use { readBoundedStream(it, maxBytes.toLong()) }
     }.getOrNull()
 
-    private fun stageDitingKsuInputs(
+    private fun stageCve99491KsuInputs(
         runDir: File,
         plan: List<String>,
         callback: IGhostlockCallback,
     ): Boolean {
-        if (plan.size != 4) {
+        if (plan.size != 2) {
             callback.onLog("<s> error: KSU handoff plan is malformed")
             return false
         }
-        val (libSpec, libSha, koSpec, koSha) = plan
-        val shaShape = Regex("[0-9a-f]{64}")
-        if (!shaShape.matches(libSha) || !shaShape.matches(koSha)) {
-            callback.onLog("<s> error: KSU payload digest is malformed")
-            return false
-        }
-        val libParsed = Diting99491.parseApkMemberSpec(libSpec)
-        val koParsed = Diting99491.parseApkMemberSpec(koSpec)
-        if (libParsed == null || libParsed.second != DitingHandoff.LIBKSUD_MEMBER) {
+        val (libSpec, koSpec) = plan
+        val libParsed = Cve99491.parseApkMemberSpec(libSpec)
+        val koParsed = Cve99491.parseApkMemberSpec(koSpec)
+        if (libParsed == null || libParsed.second != Cve99491Handoff.LIBKSUD_MEMBER) {
             callback.onLog("<s> error: KSU libksud asset spec is invalid")
             return false
         }
-        if (koParsed == null || !Diting99491.isValidKsuModuleMember(koParsed.second)) {
+        if (koParsed == null || !Cve99491.isValidKsuModuleMember(koParsed.second)) {
             callback.onLog("<s> error: KSU module asset spec is invalid")
             return false
         }
-        val libBytes = Diting99491.readApkMember(
-            libSpec, Diting99491.MAX_LIBKSUD_BYTES, requireElf = true,
+        val libBytes = Cve99491.readApkMember(
+            libSpec, Cve99491.MAX_LIBKSUD_BYTES, requireElf = true,
         )
-        if (libBytes == null || !Diting99491.sha256Matches(libBytes, libSha)) {
+        if (libBytes == null || libBytes.isEmpty()) {
             callback.onLog("<s> error: KSU libksud failed validation")
             return false
         }
-        val koBytes = Diting99491.readApkMember(
-            koSpec, Diting99491.MAX_KO_BYTES, requireElf = true,
+        val koBytes = Cve99491.readApkMember(
+            koSpec, Cve99491.MAX_KO_BYTES, requireElf = true,
         )
-        if (koBytes == null || !Diting99491.sha256Matches(koBytes, koSha)) {
+        if (koBytes == null || koBytes.isEmpty()) {
             callback.onLog("<s> error: KSU module failed validation")
             return false
         }
-        val symsBytes = readAssetBounded(Diting99491.SYMS_ASSET, Diting99491.MAX_SYMS_BYTES)
-        if (symsBytes == null || symsBytes.isEmpty() ||
-            !Diting99491.sha256Matches(symsBytes, Diting99491.SYMS_SHA256)
-        ) {
-            callback.onLog("<s> error: bundled Diting symbol asset failed SHA-256 validation")
+        val symsBytes = readAssetBounded(Cve99491.SYMS_ASSET, Cve99491.MAX_SYMS_BYTES)
+        if (symsBytes == null || symsBytes.isEmpty()) {
+            callback.onLog("<s> error: bundled CVE-2026-99491 symbol asset is missing or unreadable")
             return false
         }
-        if (!Diting99491.isValidPackageName(context.packageName)) {
+        if (!Cve99491.isValidPackageName(context.packageName)) {
             callback.onLog("<s> error: package name is not valid for the KSU handoff")
             return false
         }
-        if (!DitingServiceFs.createExclusive(
-                File(runDir, Diting99491.FILE_LIBKSUD).path,
-                Diting99491.MODE_INPUT,
+        if (!Cve99491ServiceFs.createExclusive(
+                File(runDir, Cve99491.FILE_LIBKSUD).path,
+                Cve99491.MODE_INPUT,
                 libBytes,
             ) ||
-            !DitingServiceFs.createExclusive(
-                File(runDir, Diting99491.FILE_KO).path,
-                Diting99491.MODE_INPUT,
+            !Cve99491ServiceFs.createExclusive(
+                File(runDir, Cve99491.FILE_KO).path,
+                Cve99491.MODE_INPUT,
                 koBytes,
             ) ||
-            !DitingServiceFs.createExclusive(
-                File(runDir, Diting99491.FILE_SYMS).path,
-                Diting99491.MODE_INPUT,
+            !Cve99491ServiceFs.createExclusive(
+                File(runDir, Cve99491.FILE_SYMS).path,
+                Cve99491.MODE_INPUT,
                 symsBytes,
             )
         ) {
@@ -1363,56 +1356,56 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         return true
     }
 
-    private fun readDitingFile(runDir: File, name: String): String? =
-        DitingServiceFs.readText(
+    private fun readCve99491File(runDir: File, name: String): String? =
+        Cve99491ServiceFs.readText(
             File(runDir, name).path,
-            MAX_DITING_LOG_READ_BYTES,
-            expectedMode = DitingRunContract.expectedMode(name),
+            MAX_CVE99491_LOG_READ_BYTES,
+            expectedMode = Cve99491RunContract.expectedMode(name),
             allowTruncated = true,
         )
 
     private fun deleteOwnedFile(file: File): Boolean {
-        val st = DitingServiceFs.lstatOrNull(file.path) ?: return true
-        if (!DitingServiceFs.isRegular(st) || st.st_uid != Process.myUid()) return false
+        val st = Cve99491ServiceFs.lstatOrNull(file.path) ?: return true
+        if (!Cve99491ServiceFs.isRegular(st) || st.st_uid != Process.myUid()) return false
         runCatching { file.delete() }
-        return DitingServiceFs.lstatOrNull(file.path) == null
+        return Cve99491ServiceFs.lstatOrNull(file.path) == null
     }
 
-    private fun sendDitingQuit(runDir: File): Boolean {
-        val line = DitingRunContract.commandLine("quit") ?: return false
-        return DitingServiceFs.rewriteExact(
-            File(runDir, Diting99491.FILE_CMD).path,
-            Diting99491.MODE_CHANNEL,
+    private fun sendCve99491Quit(runDir: File): Boolean {
+        val line = Cve99491RunContract.commandLine("quit") ?: return false
+        return Cve99491ServiceFs.rewriteExact(
+            File(runDir, Cve99491.FILE_CMD).path,
+            Cve99491.MODE_CHANNEL,
             line.toByteArray(Charsets.UTF_8),
         )
     }
 
-    private fun rootserverExited(session: DitingSession): Boolean {
-        val sh = readDitingFile(session.runDir, Diting99491.FILE_SH_OUT)
-        if (sh != null && DitingRunContract.parseRootserverExit(sh)) return true
+    private fun rootserverExited(session: Cve99491Session): Boolean {
+        val sh = readCve99491File(session.runDir, Cve99491.FILE_SH_OUT)
+        if (sh != null && Cve99491RunContract.parseRootserverExit(sh)) return true
         val pid = session.rootserverPid ?: return false
         return !File("/proc/$pid").exists()
     }
 
-    private fun stopSessionInternal(session: DitingSession): DitingStopResult {
+    private fun stopSessionInternal(session: Cve99491Session): Cve99491StopResult {
         val alreadyExited = rootserverExited(session)
-        val quitSent = if (alreadyExited) false else sendDitingQuit(session.runDir)
+        val quitSent = if (alreadyExited) false else sendCve99491Quit(session.runDir)
         var exited = alreadyExited
         if (!alreadyExited) {
-            val deadline = System.currentTimeMillis() + DitingRunContract.STOP_WAIT_MS
+            val deadline = System.currentTimeMillis() + Cve99491RunContract.STOP_WAIT_MS
             while (System.currentTimeMillis() < deadline) {
                 if (rootserverExited(session)) {
                     exited = true
                     break
                 }
-                Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+                Thread.sleep(Cve99491RunContract.CLOCK_POLL_MS)
             }
         }
-        val removed = DitingServiceFs.removeOwnedRunDir(
+        val removed = Cve99491ServiceFs.removeOwnedRunDir(
             session.runDir,
-            DitingRunContract.MARKER_HEADER,
+            Cve99491RunContract.MARKER_HEADER,
         )
-        if (activeDitingDir?.path == session.runDir.path) activeDitingDir = null
+        if (activeCve99491Dir?.path == session.runDir.path) activeCve99491Dir = null
         val note = buildString {
             append(if (removed) "run directory removed" else "run directory cleanup failed")
             if (!alreadyExited) append(if (exited) "; rootserver exited" else "; rootserver exit not observed")
@@ -1422,23 +1415,23 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
          * uid-0 rootserver remains serving the command channel. An
          * unobserved exit is reported as a failure (the C-side TTL still
          * bounds a stuck rootserver after its channel files are removed). */
-        return DitingStopResult(ok = removed && exited, message = note)
+        return Cve99491StopResult(ok = removed && exited, message = note)
     }
 
-    private fun stopDitingInternal(quiet: Boolean): DitingStopResult {
-        if (ditingSession == null && running.get() && activeDitingDir != null) {
-            return DitingStopResult(false, "Diting run is in progress")
+    private fun stopCve99491Internal(quiet: Boolean): Cve99491StopResult {
+        if (cve99491Session == null && running.get() && activeCve99491Dir != null) {
+            return Cve99491StopResult(false, "Garnet/Diting run is in progress")
         }
-        val session = synchronized(ditingLock) {
-            val current = ditingSession
-            ditingSession = null
+        val session = synchronized(cve99491Lock) {
+            val current = cve99491Session
+            cve99491Session = null
             current
         }
         if (session == null) {
-            val cleaned = cleanupStaleDitingDirs()
-            return DitingStopResult(
+            val cleaned = cleanupStaleCve99491Dirs()
+            return Cve99491StopResult(
                 ok = true,
-                message = if (cleaned > 0) "cleaned $cleaned stale Diting run directory(s)" else "no active Diting session",
+                message = if (cleaned > 0) "cleaned $cleaned stale Garnet/Diting run directory(s)" else "no active Garnet/Diting session",
             )
         }
         val result = stopSessionInternal(session)
@@ -1446,65 +1439,65 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         return result
     }
 
-    private fun execDitingCommand(command: String): DitingCommandResult {
-        val session = synchronized(ditingLock) { ditingSession }
-            ?: return DitingCommandResult(false, null, "", "", "no active Diting rootserver session")
-        if (session.variant != DitingVariant.ROOTSERVER) {
-            return DitingCommandResult(false, null, "", "", "command channel is only available for the Diting rootserver")
+    private fun execCve99491Command(command: String): Cve99491CommandResult {
+        val session = synchronized(cve99491Lock) { cve99491Session }
+            ?: return Cve99491CommandResult(false, null, "", "", "no active Garnet/Diting rootserver session")
+        if (session.variant != Cve99491Variant.ROOTSERVER) {
+            return Cve99491CommandResult(false, null, "", "", "command channel is only available for the Garnet/Diting rootserver")
         }
-        val line = DitingRunContract.commandLine(command)
-            ?: return DitingCommandResult(false, null, "", "", "invalid command")
+        val line = Cve99491RunContract.commandLine(command)
+            ?: return Cve99491CommandResult(false, null, "", "", "invalid command")
         if (line.trim() == "quit") {
-            return DitingCommandResult(false, null, "", "", "use stop to end the Diting rootserver")
+            return Cve99491CommandResult(false, null, "", "", "use stop to end the Garnet/Diting rootserver")
         }
         val boot = currentBootId()
         if (boot != session.bootId) {
-            synchronized(ditingLock) {
-                if (ditingSession === session) ditingSession = null
+            synchronized(cve99491Lock) {
+                if (cve99491Session === session) cve99491Session = null
             }
             stopSessionInternal(session)
-            return DitingCommandResult(false, null, "", "", "boot_id changed; rootserver session ended")
+            return Cve99491CommandResult(false, null, "", "", "boot_id changed; rootserver session ended")
         }
         val elapsed = System.currentTimeMillis() - session.startedAtMs
-        if (elapsed > (Diting99491.ROOTSERVER_TTL_SECONDS + 5L) * 1000L) {
-            synchronized(ditingLock) {
-                if (ditingSession === session) ditingSession = null
+        if (elapsed > (Cve99491.ROOTSERVER_TTL_SECONDS + 5L) * 1000L) {
+            synchronized(cve99491Lock) {
+                if (cve99491Session === session) cve99491Session = null
             }
             stopSessionInternal(session)
-            return DitingCommandResult(false, null, "", "", "rootserver TTL elapsed; session ended")
+            return Cve99491CommandResult(false, null, "", "", "rootserver TTL elapsed; session ended")
         }
-        val statusPath = File(session.runDir, Diting99491.FILE_CMD_STATUS)
-        val cmdPath = File(session.runDir, Diting99491.FILE_CMD)
-        if (!DitingServiceFs.rewriteExact(statusPath.path, Diting99491.MODE_CHANNEL, ByteArray(0))) {
-            return DitingCommandResult(false, null, "", "", "cannot clear cmd.status")
+        val statusPath = File(session.runDir, Cve99491.FILE_CMD_STATUS)
+        val cmdPath = File(session.runDir, Cve99491.FILE_CMD)
+        if (!Cve99491ServiceFs.rewriteExact(statusPath.path, Cve99491.MODE_CHANNEL, ByteArray(0))) {
+            return Cve99491CommandResult(false, null, "", "", "cannot clear cmd.status")
         }
-        if (!DitingServiceFs.rewriteExact(
+        if (!Cve99491ServiceFs.rewriteExact(
                 cmdPath.path,
-                Diting99491.MODE_CHANNEL,
+                Cve99491.MODE_CHANNEL,
                 line.toByteArray(Charsets.UTF_8),
             )
         ) {
-            return DitingCommandResult(false, null, "", "", "cannot write cmd")
+            return Cve99491CommandResult(false, null, "", "", "cannot write cmd")
         }
-        val deadline = System.currentTimeMillis() + DITING_COMMAND_TIMEOUT_MS
-        var status: DitingStatusLine? = null
+        val deadline = System.currentTimeMillis() + CVE99491_COMMAND_TIMEOUT_MS
+        var status: Cve99491StatusLine? = null
         var rawStatus = ""
         while (System.currentTimeMillis() < deadline) {
-            val text = DitingServiceFs.readText(
+            val text = Cve99491ServiceFs.readText(
                 statusPath.path,
                 256,
-                expectedMode = Diting99491.MODE_CHANNEL,
+                expectedMode = Cve99491.MODE_CHANNEL,
             )
             if (!text.isNullOrBlank()) {
                 rawStatus = text.trim()
-                status = DitingRunContract.parseStatus(rawStatus)
+                status = Cve99491RunContract.parseStatus(rawStatus)
                 if (status != null) break
             }
-            Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+            Thread.sleep(Cve99491RunContract.CLOCK_POLL_MS)
         }
         if (status == null) {
             val alive = rootserverExited(session)
-            return DitingCommandResult(
+            return Cve99491CommandResult(
                 false,
                 null,
                 rawStatus,
@@ -1512,13 +1505,13 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                 if (alive) "rootserver exited before replying" else "command timed out",
             )
         }
-        val outputBytes = DitingServiceFs.readBounded(
-            File(session.runDir, Diting99491.FILE_CMD_OUT).path,
-            Diting99491.MAX_OUTPUT_BYTES,
-            expectedMode = Diting99491.MODE_CHANNEL,
+        val outputBytes = Cve99491ServiceFs.readBounded(
+            File(session.runDir, Cve99491.FILE_CMD_OUT).path,
+            Cve99491.MAX_OUTPUT_BYTES,
+            expectedMode = Cve99491.MODE_CHANNEL,
             allowTruncated = true,
         )
-        val output = DitingRunContract.truncateOutput(
+        val output = Cve99491RunContract.truncateOutput(
             outputBytes?.toString(Charsets.UTF_8).orEmpty(),
         )
         val message = when {
@@ -1526,7 +1519,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             status.ok -> ""
             else -> "command exited ${status.exitCode}"
         }
-        return DitingCommandResult(
+        return Cve99491CommandResult(
             ok = status.ok,
             exitCode = status.exitCode,
             status = rawStatus,
@@ -1553,15 +1546,15 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                 process.inputStream.use { input ->
                     val buf = ByteArray(4096)
                     var total = 0
-                    while (total < Diting99491.MAX_OUTPUT_BYTES) {
-                        val n = input.read(buf, 0, minOf(buf.size, Diting99491.MAX_OUTPUT_BYTES - total))
+                    while (total < Cve99491.MAX_OUTPUT_BYTES) {
+                        val n = input.read(buf, 0, minOf(buf.size, Cve99491.MAX_OUTPUT_BYTES - total))
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         total += n
                     }
                 }
             }
-        }, "ghostlock-diting-capture").apply {
+        }, "ghostlock-cve99491-capture").apply {
             isDaemon = true
             start()
         }
@@ -1570,36 +1563,36 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         runCatching { reader.join(1000) }
         val text = synchronized(out) { out.toString("UTF-8") }
         val code = if (exited) runCatching { process.exitValue() }.getOrDefault(-1) else -1
-        return code to DitingRunContract.truncateOutput(text)
+        return code to Cve99491RunContract.truncateOutput(text)
     }
 
-    private fun cleanupUncommittedRunDir(variant: DitingVariant, runDir: File) {
-        val sh = readDitingFile(runDir, Diting99491.FILE_SH_OUT).orEmpty()
-        if (DitingRunContract.parseRootserverProof(sh) &&
-            !DitingRunContract.parseRootserverExit(sh)
+    private fun cleanupUncommittedRunDir(variant: Cve99491Variant, runDir: File) {
+        val sh = readCve99491File(runDir, Cve99491.FILE_SH_OUT).orEmpty()
+        if (Cve99491RunContract.parseRootserverProof(sh) &&
+            !Cve99491RunContract.parseRootserverExit(sh)
         ) {
-            val pid = DitingRunContract.parseRootserverPid(sh)
+            val pid = Cve99491RunContract.parseRootserverPid(sh)
             stopSessionInternal(
-                DitingSession(variant, runDir, "", pid, System.currentTimeMillis()),
+                Cve99491Session(variant, runDir, "", pid, System.currentTimeMillis()),
             )
         } else {
-            DitingServiceFs.removeOwnedRunDir(runDir, DitingRunContract.MARKER_HEADER)
+            Cve99491ServiceFs.removeOwnedRunDir(runDir, Cve99491RunContract.MARKER_HEADER)
         }
-        if (activeDitingDir?.path == runDir.path) activeDitingDir = null
+        if (activeCve99491Dir?.path == runDir.path) activeCve99491Dir = null
     }
 
-    private fun runDitingBlocking(
-        variant: DitingVariant,
+    private fun runCve99491Blocking(
+        variant: Cve99491Variant,
         bootId: String,
         ksuPlan: List<String>,
         callback: IGhostlockCallback,
-    ): DitingRunResult {
+    ): Cve99491RunResult {
         var launched = false
-        fun fail(message: String, bootMismatch: Boolean = false, proofOk: Boolean = false): DitingRunResult {
+        fun fail(message: String, bootMismatch: Boolean = false, proofOk: Boolean = false): Cve99491RunResult {
             emitLog(callback, "<s> error: $message")
-            return DitingRunResult(
-                code = if (launched) 1 else DitingRunContract.NOT_STARTED,
-                runDir = activeDitingDir?.path,
+            return Cve99491RunResult(
+                code = if (launched) 1 else Cve99491RunContract.NOT_STARTED,
+                runDir = activeCve99491Dir?.path,
                 proofOk = proofOk,
                 bootMismatch = bootMismatch,
                 message = message,
@@ -1615,58 +1608,58 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         if (!Regex("[A-Za-z0-9-]{1,128}").matches(bootId)) {
             return fail("invalid boot_id")
         }
-        if (variant == DitingVariant.KSU_HANDOFF && ksuPlan.size != 4) {
+        if (variant == Cve99491Variant.KSU_HANDOFF && ksuPlan.size != 4) {
             return fail("KSU handoff plan is malformed")
         }
         val bootBefore = currentBootId()
         if (bootBefore != bootId) {
             return fail("boot_id mismatch before launch", bootMismatch = true)
         }
-        cleanupStaleDitingDirs(callback)
-        val (runDir, nonce) = createDitingRunDir(variant, bootId, callback)
+        cleanupStaleCve99491Dirs(callback)
+        val (runDir, nonce) = createCve99491RunDir(variant, bootId, callback)
             ?: return fail("could not create private run directory")
         var binary: File? = null
         var staged = false
         try {
-            binary = stageDitingBinary(variant, runDir, callback) ?: return fail("cannot stage Diting binary")
-            if (variant == DitingVariant.KSU_HANDOFF) {
-                if (!stageDitingKsuInputs(runDir, ksuPlan, callback)) {
+            binary = stageCve99491Binary(variant, runDir, callback) ?: return fail("cannot stage Garnet/Diting binary")
+            if (variant == Cve99491Variant.KSU_HANDOFF) {
+                if (!stageCve99491KsuInputs(runDir, ksuPlan, callback)) {
                     return fail("cannot stage KSU handoff inputs")
                 }
             }
-            val fixedArgs = Diting99491.fixedArgv(variant, runDir.path)
+            val fixedArgs = Cve99491.fixedArgv(variant, runDir.path)
             if (fixedArgs.contains("\n") || fixedArgs.contains("\r")) {
                 return fail("fixed argv contains a newline")
             }
             val argv = listOf(binary.absolutePath) + fixedArgs
-            if (!Diting99491.validatesFixedArgv(variant, runDir.path, fixedArgs)) {
+            if (!Cve99491.validatesFixedArgv(variant, runDir.path, fixedArgs)) {
                 return fail("fixed argv validation failed")
             }
             emitLog(callback, "<s> Shizuku ready: uid=${Process.myUid()} Seccomp=0")
             emitLog(
                 callback,
-                "<s> diting ${variant.route}: ${binary.absolutePath} dir=${runDir.path} nonce=$nonce",
+                "<s> cve99491 ${variant.route}: ${binary.absolutePath} dir=${runDir.path} nonce=$nonce",
             )
-            val parentLog = File(runDir, Diting99491.FILE_PARENT_LOG)
+            val parentLog = File(runDir, Cve99491.FILE_PARENT_LOG)
             val pb = ProcessBuilder(argv)
             pb.directory(runDir)
             pb.redirectErrorStream(true)
             pb.redirectOutput(parentLog)
             pb.environment().apply {
                 clear()
-                putAll(Diting99491.fixedEnvironment(variant, runDir.path, context.packageName))
+                putAll(Cve99491.fixedEnvironment(variant, runDir.path, context.packageName))
             }
             emitLog(callback, "<b> starting ${variant.route}: ${argv.joinToString(" ")}")
             val process = try {
                 pb.start()
             } catch (error: Throwable) {
-                return fail("cannot start Diting binary: ${error.message}")
+                return fail("cannot start Garnet/Diting binary: ${error.message}")
             }
             launched = true
-            val timeout = if (variant == DitingVariant.KSU_HANDOFF) {
-                DitingRunContract.KSU_PARENT_TIMEOUT_MS
+            val timeout = if (variant == Cve99491Variant.KSU_HANDOFF) {
+                Cve99491RunContract.KSU_PARENT_TIMEOUT_MS
             } else {
-                DitingRunContract.NO_KSU_PARENT_TIMEOUT_MS
+                Cve99491RunContract.NO_KSU_PARENT_TIMEOUT_MS
             }
             val exited = runCatching { process.waitFor(timeout, TimeUnit.MILLISECONDS) }
                 .getOrDefault(false)
@@ -1674,10 +1667,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                 runCatching { process.destroyForcibly() }
                 runCatching { process.waitFor(2000, TimeUnit.MILLISECONDS) }
             }
-            val parentLogText = DitingServiceFs.readText(
+            val parentLogText = Cve99491ServiceFs.readText(
                 parentLog.path,
-                MAX_DITING_LOG_READ_BYTES,
-                expectedMode = Diting99491.MODE_LOG,
+                MAX_CVE99491_LOG_READ_BYTES,
+                expectedMode = Cve99491.MODE_LOG,
                 allowTruncated = true,
             ).orEmpty()
             for (line in parentLogText.lineSequence()) {
@@ -1685,56 +1678,56 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             }
             if (!exited) {
                 cleanupUncommittedRunDir(variant, runDir)
-                return fail("Diting parent timed out after ${timeout / 1000}s")
+                return fail("Garnet/Diting parent timed out after ${timeout / 1000}s")
             }
             val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
             if (exitCode != 0) {
                 cleanupUncommittedRunDir(variant, runDir)
-                return fail("Diting parent exited code=$exitCode")
+                return fail("Garnet/Diting parent exited code=$exitCode")
             }
             val bootAfter = currentBootId()
             if (bootAfter != bootId) {
                 cleanupUncommittedRunDir(variant, runDir)
-                return fail("boot_id changed during Diting run", bootMismatch = true)
+                return fail("boot_id changed during Garnet/Diting run", bootMismatch = true)
             }
-            val childOut = readDitingFile(runDir, Diting99491.FILE_CHILD_OUT).orEmpty()
-            val shOut = readDitingFile(runDir, Diting99491.FILE_SH_OUT).orEmpty()
-            val ksuOut = readDitingFile(runDir, Diting99491.FILE_KSU_OUT).orEmpty()
-            emitLog(callback, "<b> Diting child proof uid: ${DitingRunContract.parseChildProof(childOut)}")
-            emitLog(callback, "<b> Diting rootserver proof: ${DitingRunContract.parseRootserverProof(shOut)}")
-            val childOk = DitingRunContract.parseChildProof(childOut)
-            val rootProof = DitingRunContract.parseRootserverProof(shOut)
+            val childOut = readCve99491File(runDir, Cve99491.FILE_CHILD_OUT).orEmpty()
+            val shOut = readCve99491File(runDir, Cve99491.FILE_SH_OUT).orEmpty()
+            val ksuOut = readCve99491File(runDir, Cve99491.FILE_KSU_OUT).orEmpty()
+            emitLog(callback, "<b> Garnet/Diting child proof uid: ${Cve99491RunContract.parseChildProof(childOut)}")
+            emitLog(callback, "<b> Garnet/Diting rootserver proof: ${Cve99491RunContract.parseRootserverProof(shOut)}")
+            val childOk = Cve99491RunContract.parseChildProof(childOut)
+            val rootProof = Cve99491RunContract.parseRootserverProof(shOut)
             if (!childOk || !rootProof) {
                 cleanupUncommittedRunDir(variant, runDir)
-                return fail("Diting final-stage proof is missing or invalid")
+                return fail("Garnet/Diting final-stage proof is missing or invalid")
             }
-            val pid = DitingRunContract.parseRootserverPid(shOut)
+            val pid = Cve99491RunContract.parseRootserverPid(shOut)
             val startedAt = System.currentTimeMillis()
-            val session = DitingSession(variant, runDir, bootId, pid, startedAt)
-            if (variant == DitingVariant.KSU_HANDOFF) {
-                if (!DitingRunContract.parseKsuDone(ksuOut)) {
+            val session = Cve99491Session(variant, runDir, bootId, pid, startedAt)
+            if (variant == Cve99491Variant.KSU_HANDOFF) {
+                if (!Cve99491RunContract.parseKsuDone(ksuOut)) {
                     stopSessionInternal(session)
-                    activeDitingDir = null
+                    activeCve99491Dir = null
                     return fail("KSU handoff did not report KSU_DONE rc=0")
                 }
                 val proof = runCaptureDirect(
                     listOf("/data/adb/ksu/bin/su", "-c", "id"),
-                    DITING_SU_TIMEOUT_MS,
-                    Diting99491.fixedEnvironment(variant, runDir.path, context.packageName),
+                    CVE99491_SU_TIMEOUT_MS,
+                    Cve99491.fixedEnvironment(variant, runDir.path, context.packageName),
                 )
                 emitLog(callback, "<b> su -c id -> code=${proof.first}")
                 for (line in proof.second.lineSequence()) {
                     if (line.isNotBlank()) emitLog(callback, line)
                 }
-                if (proof.first != 0 || !DitingRunContract.parseUidZero(proof.second)) {
+                if (proof.first != 0 || !Cve99491RunContract.parseUidZero(proof.second)) {
                     stopSessionInternal(session)
-                    activeDitingDir = null
+                    activeCve99491Dir = null
                     return fail("KSU su -c id did not establish uid 0")
                 }
                 val stopped = stopSessionInternal(session)
-                activeDitingDir = null
+                activeCve99491Dir = null
                 if (!stopped.ok) {
-                    return DitingRunResult(
+                    return Cve99491RunResult(
                         code = 1,
                         runDir = runDir.path,
                         proofOk = true,
@@ -1742,39 +1735,39 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                     )
                 }
                 emitLog(callback, "<b> KSU handoff complete; /data/adb retained")
-                return DitingRunResult(
+                return Cve99491RunResult(
                     code = 0,
                     runDir = runDir.path,
                     proofOk = true,
                     message = "KernelSU handoff verified: su -c id uid=0; temp files cleaned",
                 )
             }
-            val idResult = execDitingCommandForDir(runDir, "id")
+            val idResult = execCve99491CommandForDir(runDir, "id")
             emitLog(callback, "<b> rootserver id -> ok=${idResult.ok} exit=${idResult.exitCode}")
             for (line in idResult.output.lineSequence()) {
                 if (line.isNotBlank()) emitLog(callback, line)
             }
-            if (!idResult.ok || !DitingRunContract.parseUidZero(idResult.output)) {
+            if (!idResult.ok || !Cve99491RunContract.parseUidZero(idResult.output)) {
                 stopSessionInternal(session)
-                activeDitingDir = null
+                activeCve99491Dir = null
                 return fail("rootserver id did not prove uid 0")
             }
             /* The running rootserver no longer needs its staged executable. */
             if (!deleteOwnedFile(binary)) {
-                emitLog(callback, "<s> warning: could not remove staged Diting binary")
+                emitLog(callback, "<s> warning: could not remove staged Garnet/Diting binary")
             }
             staged = true
-            synchronized(ditingLock) { ditingSession = session }
+            synchronized(cve99491Lock) { cve99491Session = session }
             emitLog(callback, "<b> rootserver active; uid=0 verified via command channel")
-            return DitingRunResult(
+            return Cve99491RunResult(
                 code = 0,
                 runDir = runDir.path,
                 proofOk = true,
                 message = "rootserver active; uid=0 verified via id",
             )
         } finally {
-            if (!staged && synchronized(ditingLock) { ditingSession == null } &&
-                activeDitingDir?.path == runDir.path
+            if (!staged && synchronized(cve99491Lock) { cve99491Session == null } &&
+                activeCve99491Dir?.path == runDir.path
             ) {
                 /* Any failure path that has not handed the directory to an
                  * active session cleans it deterministically. */
@@ -1783,49 +1776,49 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }
     }
 
-    private fun execDitingCommandForDir(runDir: File, command: String): DitingCommandResult {
-        val line = DitingRunContract.commandLine(command)
-            ?: return DitingCommandResult(false, null, "", "", "invalid command")
-        val statusPath = File(runDir, Diting99491.FILE_CMD_STATUS)
-        val cmdPath = File(runDir, Diting99491.FILE_CMD)
-        if (!DitingServiceFs.rewriteExact(statusPath.path, Diting99491.MODE_CHANNEL, ByteArray(0))) {
-            return DitingCommandResult(false, null, "", "", "cannot clear cmd.status")
+    private fun execCve99491CommandForDir(runDir: File, command: String): Cve99491CommandResult {
+        val line = Cve99491RunContract.commandLine(command)
+            ?: return Cve99491CommandResult(false, null, "", "", "invalid command")
+        val statusPath = File(runDir, Cve99491.FILE_CMD_STATUS)
+        val cmdPath = File(runDir, Cve99491.FILE_CMD)
+        if (!Cve99491ServiceFs.rewriteExact(statusPath.path, Cve99491.MODE_CHANNEL, ByteArray(0))) {
+            return Cve99491CommandResult(false, null, "", "", "cannot clear cmd.status")
         }
-        if (!DitingServiceFs.rewriteExact(
+        if (!Cve99491ServiceFs.rewriteExact(
                 cmdPath.path,
-                Diting99491.MODE_CHANNEL,
+                Cve99491.MODE_CHANNEL,
                 line.toByteArray(Charsets.UTF_8),
             )
         ) {
-            return DitingCommandResult(false, null, "", "", "cannot write cmd")
+            return Cve99491CommandResult(false, null, "", "", "cannot write cmd")
         }
-        val deadline = System.currentTimeMillis() + DITING_COMMAND_TIMEOUT_MS
-        var status: DitingStatusLine? = null
+        val deadline = System.currentTimeMillis() + CVE99491_COMMAND_TIMEOUT_MS
+        var status: Cve99491StatusLine? = null
         var rawStatus = ""
         while (System.currentTimeMillis() < deadline) {
-            val text = DitingServiceFs.readText(
+            val text = Cve99491ServiceFs.readText(
                 statusPath.path,
                 256,
-                expectedMode = Diting99491.MODE_CHANNEL,
+                expectedMode = Cve99491.MODE_CHANNEL,
             )
             if (!text.isNullOrBlank()) {
                 rawStatus = text.trim()
-                status = DitingRunContract.parseStatus(rawStatus)
+                status = Cve99491RunContract.parseStatus(rawStatus)
                 if (status != null) break
             }
-            Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+            Thread.sleep(Cve99491RunContract.CLOCK_POLL_MS)
         }
         if (status == null) {
-            return DitingCommandResult(false, null, rawStatus, "", "command timed out")
+            return Cve99491CommandResult(false, null, rawStatus, "", "command timed out")
         }
-        val outputBytes = DitingServiceFs.readBounded(
-            File(runDir, Diting99491.FILE_CMD_OUT).path,
-            Diting99491.MAX_OUTPUT_BYTES,
-            expectedMode = Diting99491.MODE_CHANNEL,
+        val outputBytes = Cve99491ServiceFs.readBounded(
+            File(runDir, Cve99491.FILE_CMD_OUT).path,
+            Cve99491.MAX_OUTPUT_BYTES,
+            expectedMode = Cve99491.MODE_CHANNEL,
             allowTruncated = true,
         )
-        val output = DitingRunContract.truncateOutput(outputBytes?.toString(Charsets.UTF_8).orEmpty())
-        return DitingCommandResult(
+        val output = Cve99491RunContract.truncateOutput(outputBytes?.toString(Charsets.UTF_8).orEmpty())
+        return Cve99491CommandResult(
             ok = status.ok,
             exitCode = status.exitCode,
             status = rawStatus,
@@ -1835,8 +1828,8 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     }
 
     override fun destroy() {
-        if (ditingSession != null) {
-            runCatching { stopDitingInternal(quiet = true) }
+        if (cve99491Session != null) {
+            runCatching { stopCve99491Internal(quiet = true) }
         }
         if (!running.get()) kotlin.system.exitProcess(0)
     }

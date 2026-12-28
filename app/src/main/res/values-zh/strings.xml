@@ -77,41 +77,41 @@
     <string name="route_matrix_garnet_ksu">Garnet · Diting KernelSU 交接</string>
     <string name="route_matrix_garnet_rootserver_summary">通过 Shizuku 启动临时 rootserver；每次开机仅一次。</string>
     <string name="route_matrix_garnet_ksu_summary">从已安装管理器载荷进行 KernelSU 交接；每次开机仅一次。</string>
-    <string name="diting_card_title">Garnet · Diting</string>
-    <string name="diting_status_starting">正在启动 Garnet · Diting…</string>
-    <string name="diting_status_root_active">Rootserver 已运行 · 已验证 uid=0</string>
-    <string name="diting_status_handoff_done">KernelSU 交接完成 · 已验证 uid=0</string>
-    <string name="diting_status_stopping">正在停止 rootserver…</string>
-    <string name="diting_status_failed">Garnet · Diting 已停止</string>
-    <string name="diting_status_needs_reboot">需要重启后才能再次尝试 Garnet</string>
-    <string name="diting_action_command">执行 root 命令</string>
-    <string name="diting_action_stop">停止 rootserver</string>
-    <string name="diting_command_title">Root 命令</string>
-    <string name="diting_command_label">命令（直接 argv，无 shell）</string>
-    <string name="diting_command_run">执行</string>
-    <string name="diting_preflight_title">Garnet 路线被阻止</string>
-    <string name="diting_reboot_first_title">请先重启</string>
-    <string name="diting_reboot_first_message">本次开机已尝试过 Garnet/Diting，请重启后再试。</string>
-    <string name="diting_failure_release_mismatch">当前内核版本不是 Garnet/Diting 指定的精确版本，无法使用该路线。</string>
-    <string name="diting_failure_route_not_declared">当前配置未声明此 Garnet/Diting 变体。</string>
-    <string name="diting_failure_shizuku_not_ready">Shizuku Shell 权限尚未就绪，请安装、启动并授权 Shizuku 后重试。</string>
-    <string name="diting_failure_shell_environment_invalid">Shizuku Shell 必须以 uid 2000 运行在 u:r:shell:s0 域。</string>
-    <string name="diting_failure_selinux_not_enforcing">Garnet/Diting 路线要求 SELinux 处于 Enforcing 模式。</string>
-    <string name="diting_failure_uptime_too_low">运行 Garnet/Diting 前，设备开机时间需至少 60 秒。</string>
-    <string name="diting_failure_boot_id_unreadable">无法读取 boot ID，请重启后重试。</string>
-    <string name="diting_failure_tracefs_denied">需要 Shell 对 tracefs 的 trigger、tracing 与 raw 读取权限。</string>
-    <string name="diting_failure_uhid_missing">此设备上没有可用的 /dev/uhid。</string>
-    <string name="diting_failure_ksu_already_loaded">KernelSU 已加载，或无法确认其加载状态。</string>
-    <string name="diting_failure_ksu_manager_unavailable">没有适用于当前 KMI 的已安装 KernelSU 管理器。</string>
-    <string name="diting_failure_ksu_payload_missing">已安装的管理器 APK 不包含匹配的 kernelsu.ko 和 libksud.so。</string>
-    <string name="diting_failure_syms_asset_invalid">内置的 Garnet/Diting 符号资源未通过 SHA-256 校验。</string>
-    <string name="diting_shizuku_missing_message">Garnet/Diting 路线需要 Shizuku，请安装并启动。</string>
-    <string name="diting_shizuku_not_running_message">Shizuku 已安装但未运行。请在 Shizuku 应用中启动后重试。</string>
-    <string name="diting_shizuku_permission_message">请在 Shizuku 应用中允许本应用后重试。</string>
-    <string name="diting_command_invalid">命令无效：请输入不超过 511 字节的直接 argv（不经过 shell）。</string>
-    <string name="diting_stop_done">Garnet/Diting rootserver 已停止。</string>
-    <string name="diting_stop_failed_title">Garnet/Diting 停止失败</string>
-    <string name="run_notif_success_text_diting">Garnet/Diting root 权限已验证（uid=0）。</string>
+    <string name="cve99491_card_title">Garnet · Diting</string>
+    <string name="cve99491_status_starting">正在启动 Garnet · Diting…</string>
+    <string name="cve99491_status_root_active">Rootserver 已运行 · 已验证 uid=0</string>
+    <string name="cve99491_status_handoff_done">KernelSU 交接完成 · 已验证 uid=0</string>
+    <string name="cve99491_status_stopping">正在停止 rootserver…</string>
+    <string name="cve99491_status_failed">Garnet · Diting 已停止</string>
+    <string name="cve99491_status_needs_reboot">需要重启后才能再次尝试 Garnet</string>
+    <string name="cve99491_action_command">执行 root 命令</string>
+    <string name="cve99491_action_stop">停止 rootserver</string>
+    <string name="cve99491_command_title">Root 命令</string>
+    <string name="cve99491_command_label">命令（直接 argv，无 shell）</string>
+    <string name="cve99491_command_run">执行</string>
+    <string name="cve99491_preflight_title">Garnet 路线被阻止</string>
+    <string name="cve99491_reboot_first_title">请先重启</string>
+    <string name="cve99491_reboot_first_message">本次开机已尝试过 Garnet/Diting，请重启后再试。</string>
+    <string name="cve99491_failure_release_mismatch">当前内核版本不是 Garnet/Diting 指定的精确版本，无法使用该路线。</string>
+    <string name="cve99491_failure_route_not_declared">当前配置未声明此 Garnet/Diting 变体。</string>
+    <string name="cve99491_failure_shizuku_not_ready">Shizuku Shell 权限尚未就绪，请安装、启动并授权 Shizuku 后重试。</string>
+    <string name="cve99491_failure_shell_environment_invalid">Shizuku Shell 必须以 uid 2000 运行在 u:r:shell:s0 域。</string>
+    <string name="cve99491_failure_selinux_not_enforcing">Garnet/Diting 路线要求 SELinux 处于 Enforcing 模式。</string>
+    <string name="cve99491_failure_uptime_too_low">运行 Garnet/Diting 前，设备开机时间需至少 60 秒。</string>
+    <string name="cve99491_failure_boot_id_unreadable">无法读取 boot ID，请重启后重试。</string>
+    <string name="cve99491_failure_tracefs_denied">需要 Shell 对 tracefs 的 trigger、tracing 与 raw 读取权限。</string>
+    <string name="cve99491_failure_uhid_missing">此设备上没有可用的 /dev/uhid。</string>
+    <string name="cve99491_failure_ksu_already_loaded">KernelSU 已加载，或无法确认其加载状态。</string>
+    <string name="cve99491_failure_ksu_manager_unavailable">没有适用于当前 KMI 的已安装 KernelSU 管理器。</string>
+    <string name="cve99491_failure_ksu_payload_missing">已安装的管理器 APK 不包含匹配的 kernelsu.ko 和 libksud.so。</string>
+    <string name="cve99491_failure_syms_asset_invalid">内置的 Garnet/Diting 符号资源缺失或无法读取。</string>
+    <string name="cve99491_shizuku_missing_message">Garnet/Diting 路线需要 Shizuku，请安装并启动。</string>
+    <string name="cve99491_shizuku_not_running_message">Shizuku 已安装但未运行。请在 Shizuku 应用中启动后重试。</string>
+    <string name="cve99491_shizuku_permission_message">请在 Shizuku 应用中允许本应用后重试。</string>
+    <string name="cve99491_command_invalid">命令无效：请输入不超过 511 字节的直接 argv（不经过 shell）。</string>
+    <string name="cve99491_stop_done">Garnet/Diting rootserver 已停止。</string>
+    <string name="cve99491_stop_failed_title">Garnet/Diting 停止失败</string>
+    <string name="run_notif_success_text_cve99491">Garnet/Diting root 权限已验证（uid=0）。</string>
     <string name="carrier_choice_title">载体</string>
     <string name="carrier_choice_native_label">原生（64 位）</string>
     <string name="carrier_choice_compat_label">兼容（32 位）</string>

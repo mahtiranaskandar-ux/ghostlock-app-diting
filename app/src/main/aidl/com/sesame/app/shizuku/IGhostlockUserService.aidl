@@ -58,15 +58,15 @@ interface IGhostlockUserService {
      * before starting an armed-guard/kptr=2 run. */
     String probeGuardRuntime() = 10;
 
-    /* Diting/Garnet CVE-2026-99491 boundary. Facts are the shell-side
-     * preflight inputs; startDiting builds and runs the fixed argv itself
+    /* Garnet/Diting CVE-2026-99491 boundary. Facts are the shell-side
+     * preflight inputs; startCve99491 builds and runs the fixed argv itself
      * (never shell-interpreted). ksuPlan is
-     * [libksudSpec, libksudSha256, koSpec, koSha256] or empty for the
+     * [libksudSpec, koSpec] or empty for the
      * temporary-root variant. The callback reports the start/run outcome;
      * a successful temporary-root run keeps the rootserver session alive
-     * in this service until ditingCommand/stopDiting/rebuild cleanup. */
-    String[] readDitingFacts() = 11;
-    void startDiting(String variant, String bootId, in String[] ksuPlan, IGhostlockCallback callback) = 12;
-    String ditingCommand(String command) = 13;
-    String stopDiting() = 14;
+     * in this service until cve99491Command/stopCve99491/rebuild cleanup. */
+    String[] readCve99491Facts() = 11;
+    void startCve99491(String variant, String bootId, in String[] ksuPlan, IGhostlockCallback callback) = 12;
+    String cve99491Command(String command) = 13;
+    String stopCve99491() = 14;
 }

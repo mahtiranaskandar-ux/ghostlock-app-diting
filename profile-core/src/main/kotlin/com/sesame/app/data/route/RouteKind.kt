@@ -14,19 +14,19 @@ enum class RouteKind(val wire: UInt, val token: String) {
 
 /**
  * The explicit engine that owns a route candidate. Native syscalls, the timer
- * backend and the two Diting variants are distinct engines: a boolean
- * `timer` flag cannot tell Diting apart from native and must not decide
+ * backend and the two Garnet/Diting variants are distinct engines: a boolean
+ * `timer` flag cannot tell Garnet/Diting apart from native and must not decide
  * command dispatch or persistence.
  */
 enum class RouteEngine {
     NATIVE,
     TIMER,
-    DITING_ROOTSERVER,
-    DITING_KSU,
+    CVE99491_ROOTSERVER,
+    CVE99491_KSU,
     ;
 
     val isNative: Boolean get() = this == NATIVE
     val isTimer: Boolean get() = this == TIMER
-    val isDiting: Boolean get() = this == DITING_ROOTSERVER || this == DITING_KSU
-    val ditingKsuHandoff: Boolean get() = this == DITING_KSU
+    val isCve99491: Boolean get() = this == CVE99491_ROOTSERVER || this == CVE99491_KSU
+    val cve99491KsuHandoff: Boolean get() = this == CVE99491_KSU
 }

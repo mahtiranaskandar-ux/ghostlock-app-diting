@@ -253,7 +253,7 @@ data class LockState(
  */
 data class RouteCandidate(
     val name: String,
-    /** The engine that owns this candidate: native, timer or Diting variant. */
+    /** The engine that owns this candidate: native, timer or Garnet/Diting variant. */
     val engine: RouteEngine = RouteEngine.NATIVE,
     /**
      * The carriers this route's branch states (`native`/`compat`), primary
@@ -276,24 +276,24 @@ data class RouteCandidate(
     /** Derived compatibility flag; prefer [engine] in new code. */
     val timer: Boolean get() = engine.isTimer
     val isNative: Boolean get() = engine.isNative
-    val isDiting: Boolean get() = engine.isDiting
-    val ditingKsuHandoff: Boolean get() = engine.ditingKsuHandoff
+    val isCve99491: Boolean get() = engine.isCve99491
+    val cve99491KsuHandoff: Boolean get() = engine.cve99491KsuHandoff
 }
 
-/** The two Diting routes gated by the exact release and the profile block. */
-enum class DitingVariant(val route: String, val blockFlag: String) {
-    ROOTSERVER("diting", "rootserver"),
-    KSU_HANDOFF("diting_ksu", "ksu_handoff"),
+/** The two Garnet/Diting routes gated by the exact release and the profile block. */
+enum class Cve99491Variant(val route: String, val blockFlag: String) {
+    ROOTSERVER("cve99491", "rootserver"),
+    KSU_HANDOFF("cve99491_ksu", "ksu_handoff"),
     ;
 
     companion object {
-        fun ofRoute(route: String?): DitingVariant? =
+        fun ofRoute(route: String?): Cve99491Variant? =
             entries.firstOrNull { it.route == route }
     }
 }
 
-/** Lifecycle phases of one Diting session (temporary root or KSU handoff). */
-enum class DitingPhase {
+/** Lifecycle phases of one Garnet/Diting session (temporary root or KSU handoff). */
+enum class Cve99491Phase {
     IDLE,
     STARTING,
     RUNNING,
@@ -305,20 +305,20 @@ enum class DitingPhase {
 }
 
 /**
- * Immutable snapshot of the Diting session state. The UI holds it in
+ * Immutable snapshot of the Garnet/Diting session state. The UI holds it in
  * [com.sesame.app.ui.state.SessionState]; the service owns the process.
  */
-data class DitingSessionSnapshot(
-    val phase: DitingPhase = DitingPhase.IDLE,
-    val variant: DitingVariant? = null,
+data class Cve99491SessionSnapshot(
+    val phase: Cve99491Phase = Cve99491Phase.IDLE,
+    val variant: Cve99491Variant? = null,
     val rootActive: Boolean = false,
     val handoffComplete: Boolean = false,
     val canRunCommand: Boolean = false,
     val message: String = "",
 )
 
-/** Why the Diting-specific pre-flight refused to start a run. */
-enum class DitingPreflightFailure {
+/** Why the Garnet/Diting-specific pre-flight refused to start a run. */
+enum class Cve99491PreflightFailure {
     RELEASE_MISMATCH,
     ROUTE_NOT_DECLARED,
     SHIZUKU_NOT_READY,
@@ -334,39 +334,37 @@ enum class DitingPreflightFailure {
     SYMS_ASSET_INVALID,
 }
 
-/** Dynamic KSU payload selected by Diting pre-flight from the installed manager. */
-data class DitingKsuPlan(
+/** Dynamic KSU payload selected by Garnet/Diting pre-flight from the installed manager. */
+data class Cve99491KsuPlan(
     val packageName: String,
     val label: String,
     val kmi: String,
     val libksudSpec: String,
-    val libksudSha256: String,
     val koSpec: String,
-    val koSha256: String,
 )
 
 /**
- * Diting pre-flight result, kept separate from [PreflightResult] so the
+ * Garnet/Diting pre-flight result, kept separate from [PreflightResult] so the
  * native/timer manager requirement is never forced onto temporary-root runs.
  */
-sealed interface DitingPreflightResult {
+sealed interface Cve99491PreflightResult {
     data class Passed(
-        val variant: DitingVariant,
+        val variant: Cve99491Variant,
         val bootId: String,
         val shellId: String = "",
         val shellDomain: String = "",
         val appList: String? = null,
-        val ksuPlan: DitingKsuPlan? = null,
-    ) : DitingPreflightResult
+        val ksuPlan: Cve99491KsuPlan? = null,
+    ) : Cve99491PreflightResult
 
     data class Blocked(
-        val failure: DitingPreflightFailure,
+        val failure: Cve99491PreflightFailure,
         val reasons: List<String> = emptyList(),
-    ) : DitingPreflightResult
+    ) : Cve99491PreflightResult
 }
 
-/** Outcome of one Diting service run. */
-data class DitingRunResult(
+/** Outcome of one Garnet/Diting service run. */
+data class Cve99491RunResult(
     val code: Int,
     val runDir: String? = null,
     val proofOk: Boolean = false,
@@ -375,7 +373,7 @@ data class DitingRunResult(
 )
 
 /** Outcome of one rootserver command-channel round-trip. */
-data class DitingCommandResult(
+data class Cve99491CommandResult(
     val ok: Boolean,
     val exitCode: Int? = null,
     val status: String = "",
@@ -383,8 +381,8 @@ data class DitingCommandResult(
     val message: String = "",
 )
 
-/** Outcome of stopping a Diting rootserver and cleaning its private run dir. */
-data class DitingStopResult(
+/** Outcome of stopping a Garnet/Diting rootserver and cleaning its private run dir. */
+data class Cve99491StopResult(
     val ok: Boolean,
     val message: String = "",
 )
@@ -457,10 +455,10 @@ data class ProfileConfig(
      * hooks_defend guard is present and kptr_restrict is 2.
      */
     val hasKptrRestrictSymbol: Boolean = false,
-    /** Resolved profile declares the rootserver Diting variant for the exact release. */
-    val ditingRootserverAvailable: Boolean = false,
-    /** Resolved profile declares the KernelSU-handoff Diting variant for the exact release. */
-    val ditingKsuHandoffAvailable: Boolean = false,
+    /** Resolved profile declares the rootserver Garnet/Diting variant for the exact release. */
+    val cve99491RootserverAvailable: Boolean = false,
+    /** Resolved profile declares the KernelSU-handoff Garnet/Diting variant for the exact release. */
+    val cve99491KsuHandoffAvailable: Boolean = false,
 ) {
     companion object {
         /** The native syscall vocabulary. */

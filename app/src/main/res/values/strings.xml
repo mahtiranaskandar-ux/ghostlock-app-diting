@@ -77,41 +77,41 @@
     <string name="route_matrix_garnet_ksu">Garnet · Diting KernelSU handoff</string>
     <string name="route_matrix_garnet_rootserver_summary">Temporary rootserver via Shizuku; one attempt per boot.</string>
     <string name="route_matrix_garnet_ksu_summary">KernelSU handoff from the installed manager payload; one attempt per boot.</string>
-    <string name="diting_card_title">Garnet · Diting</string>
-    <string name="diting_status_starting">Starting Garnet · Diting…</string>
-    <string name="diting_status_root_active">Rootserver active · uid=0 verified</string>
-    <string name="diting_status_handoff_done">KernelSU handoff complete · uid=0 verified</string>
-    <string name="diting_status_stopping">Stopping rootserver…</string>
-    <string name="diting_status_failed">Garnet · Diting stopped</string>
-    <string name="diting_status_needs_reboot">Reboot required before another Garnet attempt</string>
-    <string name="diting_action_command">Run root command</string>
-    <string name="diting_action_stop">Stop rootserver</string>
-    <string name="diting_command_title">Root command</string>
-    <string name="diting_command_label">Command (direct argv, no shell)</string>
-    <string name="diting_command_run">Run</string>
-    <string name="diting_preflight_title">Garnet route blocked</string>
-    <string name="diting_reboot_first_title">Reboot first</string>
-    <string name="diting_reboot_first_message">A Garnet/Diting attempt already ran on this boot; reboot before retrying.</string>
-    <string name="diting_failure_release_mismatch">This kernel release is not the exact Garnet/Diting release; the route is unavailable.</string>
-    <string name="diting_failure_route_not_declared">The active profile does not declare this Garnet/Diting variant.</string>
-    <string name="diting_failure_shizuku_not_ready">Shizuku shell access is not ready. Install, start, and authorize Shizuku, then try again.</string>
-    <string name="diting_failure_shell_environment_invalid">The Shizuku shell must run as uid 2000 in u:r:shell:s0.</string>
-    <string name="diting_failure_selinux_not_enforcing">SELinux must be Enforcing for the Garnet/Diting route.</string>
-    <string name="diting_failure_uptime_too_low">The device must have been booted for at least 60 seconds before running Garnet/Diting.</string>
-    <string name="diting_failure_boot_id_unreadable">The boot ID could not be read; reboot and try again.</string>
-    <string name="diting_failure_tracefs_denied">Shell access to tracefs trigger, tracing, and raw reads is required.</string>
-    <string name="diting_failure_uhid_missing">/dev/uhid is unavailable on this device.</string>
-    <string name="diting_failure_ksu_already_loaded">KernelSU is already loaded, or its state cannot be verified.</string>
-    <string name="diting_failure_ksu_manager_unavailable">No installed KernelSU manager is viable for this KMI.</string>
-    <string name="diting_failure_ksu_payload_missing">The installed manager APK does not contain the matching kernelsu.ko and libksud.so.</string>
-    <string name="diting_failure_syms_asset_invalid">The bundled Garnet/Diting symbol asset failed SHA-256 validation.</string>
-    <string name="diting_shizuku_missing_message">The Garnet/Diting route needs Shizuku; install and start it.</string>
-    <string name="diting_shizuku_not_running_message">Shizuku is installed but not running. Start it from the Shizuku app, then run again.</string>
-    <string name="diting_shizuku_permission_message">Open the Shizuku app and allow this app, then run again.</string>
-    <string name="diting_command_invalid">Invalid command: enter direct argv of at most 511 bytes (no shell).</string>
-    <string name="diting_stop_done">Garnet/Diting rootserver stopped.</string>
-    <string name="diting_stop_failed_title">Garnet/Diting stop failed</string>
-    <string name="run_notif_success_text_diting">Garnet/Diting root access verified (uid=0).</string>
+    <string name="cve99491_card_title">Garnet · Diting</string>
+    <string name="cve99491_status_starting">Starting Garnet · Diting…</string>
+    <string name="cve99491_status_root_active">Rootserver active · uid=0 verified</string>
+    <string name="cve99491_status_handoff_done">KernelSU handoff complete · uid=0 verified</string>
+    <string name="cve99491_status_stopping">Stopping rootserver…</string>
+    <string name="cve99491_status_failed">Garnet · Diting stopped</string>
+    <string name="cve99491_status_needs_reboot">Reboot required before another Garnet attempt</string>
+    <string name="cve99491_action_command">Run root command</string>
+    <string name="cve99491_action_stop">Stop rootserver</string>
+    <string name="cve99491_command_title">Root command</string>
+    <string name="cve99491_command_label">Command (direct argv, no shell)</string>
+    <string name="cve99491_command_run">Run</string>
+    <string name="cve99491_preflight_title">Garnet route blocked</string>
+    <string name="cve99491_reboot_first_title">Reboot first</string>
+    <string name="cve99491_reboot_first_message">A Garnet/Diting attempt already ran on this boot; reboot before retrying.</string>
+    <string name="cve99491_failure_release_mismatch">This kernel release is not the exact Garnet/Diting release; the route is unavailable.</string>
+    <string name="cve99491_failure_route_not_declared">The active profile does not declare this Garnet/Diting variant.</string>
+    <string name="cve99491_failure_shizuku_not_ready">Shizuku shell access is not ready. Install, start, and authorize Shizuku, then try again.</string>
+    <string name="cve99491_failure_shell_environment_invalid">The Shizuku shell must run as uid 2000 in u:r:shell:s0.</string>
+    <string name="cve99491_failure_selinux_not_enforcing">SELinux must be Enforcing for the Garnet/Diting route.</string>
+    <string name="cve99491_failure_uptime_too_low">The device must have been booted for at least 60 seconds before running Garnet/Diting.</string>
+    <string name="cve99491_failure_boot_id_unreadable">The boot ID could not be read; reboot and try again.</string>
+    <string name="cve99491_failure_tracefs_denied">Shell access to tracefs trigger, tracing, and raw reads is required.</string>
+    <string name="cve99491_failure_uhid_missing">/dev/uhid is unavailable on this device.</string>
+    <string name="cve99491_failure_ksu_already_loaded">KernelSU is already loaded, or its state cannot be verified.</string>
+    <string name="cve99491_failure_ksu_manager_unavailable">No installed KernelSU manager is viable for this KMI.</string>
+    <string name="cve99491_failure_ksu_payload_missing">The installed manager APK does not contain the matching kernelsu.ko and libksud.so.</string>
+    <string name="cve99491_failure_syms_asset_invalid">The bundled Garnet/Diting symbol asset is missing or unreadable.</string>
+    <string name="cve99491_shizuku_missing_message">The Garnet/Diting route needs Shizuku; install and start it.</string>
+    <string name="cve99491_shizuku_not_running_message">Shizuku is installed but not running. Start it from the Shizuku app, then run again.</string>
+    <string name="cve99491_shizuku_permission_message">Open the Shizuku app and allow this app, then run again.</string>
+    <string name="cve99491_command_invalid">Invalid command: enter direct argv of at most 511 bytes (no shell).</string>
+    <string name="cve99491_stop_done">Garnet/Diting rootserver stopped.</string>
+    <string name="cve99491_stop_failed_title">Garnet/Diting stop failed</string>
+    <string name="run_notif_success_text_cve99491">Garnet/Diting root access verified (uid=0).</string>
     <string name="carrier_choice_title">Carrier</string>
     <string name="carrier_choice_native_label">native (64-bit)</string>
     <string name="carrier_choice_compat_label">compat (32-bit)</string>

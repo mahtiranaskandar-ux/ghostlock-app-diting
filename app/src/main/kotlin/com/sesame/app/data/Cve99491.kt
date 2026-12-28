@@ -1,32 +1,29 @@
 package com.sesame.app.data
 
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.ProfileConfig
-import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
- * Fixed facts and gates for the Diting/Garnet CVE-2026-99491 engine.
+ * Fixed facts and gates for the Garnet/Diting CVE-2026-99491 engine.
  *
- * The engine addresses are compiled into the Diting binaries; this object only
+ * The engine addresses are compiled into the Garnet/Diting binaries; this object only
  * holds the exact release gate, the two route names, the fixed argv contract
  * and the one bundled release asset (the kernel symbol table). No device name
  * (including `diting` or `garnet`) participates in any decision.
  */
-object Diting99491 {
+object Cve99491 {
     const val RELEASE = "5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348"
 
-    const val ROUTE_ROOTSERVER = "diting"
-    const val ROUTE_KSU_HANDOFF = "diting_ksu"
+    const val ROUTE_ROOTSERVER = "cve99491"
+    const val ROUTE_KSU_HANDOFF = "cve99491_ksu"
 
-    const val ASSET_DIR = "diting"
-    const val SYMS_ASSET = "diting/ko-syms-5.10.246-diting.txt"
-    const val SYMS_FILE_NAME = "ko-syms-5.10.246-diting.txt"
-    const val SYMS_SHA256 =
-        "bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80"
+    const val ASSET_DIR = "cve99491"
+    const val SYMS_ASSET = "cve99491/ko-syms-5.10.246-garnet-diting.txt"
+    const val SYMS_FILE_NAME = "ko-syms-5.10.246-garnet-diting.txt"
 
-    const val RUN_PREFIX = "/data/local/tmp/ghostlock-diting-"
+    const val RUN_PREFIX = "/data/local/tmp/ghostlock-cve99491-"
     const val MAX_RUN_DIR_NAME = 96
     const val MAX_COMMAND_BYTES = 511
     const val MAX_OUTPUT_BYTES = 64 * 1024
@@ -35,9 +32,9 @@ object Diting99491 {
     const val MAX_LIBKSUD_BYTES = 32L * 1024 * 1024
     const val MAX_KO_BYTES = 8L * 1024 * 1024
 
-    const val RUN_MARKER = ".diting-run"
-    const val BIN_ROOTSERVER = "libditing.so"
-    const val BIN_KSU = "libditing_ksu.so"
+    const val RUN_MARKER = ".cve99491-run"
+    const val BIN_ROOTSERVER = "libcve99491.so"
+    const val BIN_KSU = "libcve99491_ksu.so"
 
     /** Every mutable runtime file lives directly in the private 0711 run dir. */
     const val FILE_CMD = "cmd"
@@ -76,29 +73,29 @@ object Diting99491 {
 
     fun releaseMatches(release: String?): Boolean = release == RELEASE
 
-    fun routeFor(variant: DitingVariant): String = when (variant) {
-        DitingVariant.ROOTSERVER -> ROUTE_ROOTSERVER
-        DitingVariant.KSU_HANDOFF -> ROUTE_KSU_HANDOFF
+    fun routeFor(variant: Cve99491Variant): String = when (variant) {
+        Cve99491Variant.ROOTSERVER -> ROUTE_ROOTSERVER
+        Cve99491Variant.KSU_HANDOFF -> ROUTE_KSU_HANDOFF
     }
 
-    fun variantForRoute(route: String?): DitingVariant? = DitingVariant.ofRoute(route)
+    fun variantForRoute(route: String?): Cve99491Variant? = Cve99491Variant.ofRoute(route)
 
-    fun assetDeclared(config: ProfileConfig?, variant: DitingVariant): Boolean {
+    fun assetDeclared(config: ProfileConfig?, variant: Cve99491Variant): Boolean {
         if (config == null || !config.hasProfile) return false
         if (!releaseMatches(config.release)) return false
         return when (variant) {
-            DitingVariant.ROOTSERVER -> config.ditingRootserverAvailable
-            DitingVariant.KSU_HANDOFF -> config.ditingKsuHandoffAvailable
+            Cve99491Variant.ROOTSERVER -> config.cve99491RootserverAvailable
+            Cve99491Variant.KSU_HANDOFF -> config.cve99491KsuHandoffAvailable
         }
     }
 
-    fun gated(config: ProfileConfig?, deviceRelease: String, variant: DitingVariant): Boolean =
+    fun gated(config: ProfileConfig?, deviceRelease: String, variant: Cve99491Variant): Boolean =
         releaseMatches(deviceRelease) && assetDeclared(config, variant)
 
     fun isValidRunDirName(name: String): Boolean =
-        name.startsWith("ghostlock-diting-") &&
+        name.startsWith("ghostlock-cve99491-") &&
             name.length <= MAX_RUN_DIR_NAME &&
-            SUFFIX.matches(name.removePrefix("ghostlock-diting-"))
+            SUFFIX.matches(name.removePrefix("ghostlock-cve99491-"))
 
     fun isValidRunDirPath(path: String?): Boolean {
         if (path == null || !path.startsWith(RUN_PREFIX)) return false
@@ -122,7 +119,7 @@ object Diting99491 {
     }
 
     /** The argv the service executes directly. No shell is ever involved. */
-    fun fixedArgv(variant: DitingVariant, runDir: String): List<String> {
+    fun fixedArgv(variant: Cve99491Variant, runDir: String): List<String> {
         val base = mutableListOf(
             "--spread", "16384", "1200",
             "--cpu", "0-7",
@@ -132,41 +129,41 @@ object Diting99491 {
             "--avc-tries", "0",
             "--ksud-mode", "finit_module",
         )
-        if (variant == DitingVariant.KSU_HANDOFF) {
+        if (variant == Cve99491Variant.KSU_HANDOFF) {
             base += listOf("--syms", "$runDir/$FILE_SYMS")
         }
         return base
     }
 
     /** Re-checks the fixed argv before it reaches ProcessBuilder. */
-    fun validatesFixedArgv(variant: DitingVariant, runDir: String, argv: List<String>): Boolean {
+    fun validatesFixedArgv(variant: Cve99491Variant, runDir: String, argv: List<String>): Boolean {
         if (!isValidRunDirPath(runDir)) return false
         return argv == fixedArgv(variant, runDir)
     }
 
     /** The exact staged KSU inputs the service will create under the run dir. */
     fun ksuEnv(runDir: String, packageName: String): Map<String, String> = mapOf(
-        "DITING_RUN_DIR" to runDir,
-        "DITING_PACKAGE" to packageName,
-        "DITING_SYMS" to "$runDir/$FILE_SYMS",
-        "DITING_LIBKSUD" to "$runDir/$FILE_LIBKSUD",
-        "DITING_KO" to "$runDir/$FILE_KO",
+        "CVE99491_RUN_DIR" to runDir,
+        "CVE99491_PACKAGE" to packageName,
+        "CVE99491_SYMS" to "$runDir/$FILE_SYMS",
+        "CVE99491_LIBKSUD" to "$runDir/$FILE_LIBKSUD",
+        "CVE99491_KO" to "$runDir/$FILE_KO",
     )
 
-    fun rootEnv(runDir: String): Map<String, String> = mapOf("DITING_RUN_DIR" to runDir)
+    fun rootEnv(runDir: String): Map<String, String> = mapOf("CVE99491_RUN_DIR" to runDir)
 
     /**
-     * The complete environment handed to a Diting process. The service clears
+     * The complete environment handed to a Garnet/Diting process. The service clears
      * the inherited environment before applying this map, so only the fixed
-     * Android basics and the variant's exact Diting paths reach the binary.
+     * Android basics and the variant's exact Garnet/Diting paths reach the binary.
      */
-    fun fixedEnvironment(variant: DitingVariant, runDir: String, packageName: String): Map<String, String> {
+    fun fixedEnvironment(variant: Cve99491Variant, runDir: String, packageName: String): Map<String, String> {
         val base = linkedMapOf(
             "PATH" to "/system/bin:/system/xbin:/vendor/bin",
             "ANDROID_ROOT" to "/system",
             "ANDROID_DATA" to "/data",
         )
-        if (variant == DitingVariant.KSU_HANDOFF) {
+        if (variant == Cve99491Variant.KSU_HANDOFF) {
             base.putAll(ksuEnv(runDir, packageName))
         } else {
             base.putAll(rootEnv(runDir))
@@ -202,14 +199,8 @@ object Diting99491 {
         val suffix = "_kernelsu.ko"
         if (!member.startsWith(prefix) || !member.endsWith(suffix)) return false
         val kmi = member.removePrefix(prefix).removeSuffix(suffix)
-        return DitingHandoff.isSafeKmi(kmi)
+        return Cve99491Handoff.isSafeKmi(kmi)
     }
-
-    fun sha256(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes)
-            .joinToString("") { "%02x".format(it) }
-
-    fun sha256Matches(bytes: ByteArray, expected: String): Boolean = sha256(bytes) == expected
 
     fun isElfAarch64(bytes: ByteArray): Boolean {
         if (bytes.size < 64) return false

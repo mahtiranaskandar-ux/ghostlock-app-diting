@@ -1,9 +1,9 @@
 #!/bin/sh
-# Verify the vendored Diting source boundary and packaged assets.
+# Verify the vendored Garnet/Diting (CVE-2026-99491) source boundary and packaged assets.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-UPSTREAM=${1:-${DITING_SOURCE_DIR:-}}
+UPSTREAM=${1:-${CVE99491_SOURCE_DIR:-}}
 fail=0
 
 die() { echo "[-] $*" >&2; fail=1; }
@@ -17,31 +17,28 @@ check_sha() {
     [ "$got" = "$want" ] || die "$file sha256 $got != $want"
 }
 
-check_sha d5aec1e8a405db25e41d34625bb6299453092b41301ff80744e7ff1a556bc7a5 src/cve99491/exp.c
-check_sha 7bae1f71b8317cc2b0ddd34601d64c3b14686c45acb981050a4c4808c1d17309 src/cve99491/ksu_boot.c
+check_sha 11ff2bb1af4642ee55189bd77c61ca7d552202cc2e1a629c85a6e5b409e9b73f src/cve99491/exp.c
+check_sha a06ceab8a73aacad1931f2433f946f7e5d82e369e3998c47058ec4da99546084 src/cve99491/ksu_boot.c
 check_sha 830aab749c702410801d48407ee07e5353b1f666074b070df873c10c10f7b196 src/cve99491/ksu_boot.h
 check_sha f327633d9fd1c20cc39c0cabd594948c925aac27aed93bf14ac5bec1595301e9 src/cve99491/ko_patch.c
-check_sha bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80 app/src/main/assets/diting/ko-syms-5.10.246-diting.txt
+check_sha bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80 app/src/main/assets/cve99491/ko-syms-5.10.246-garnet-diting.txt
 
 # The shared /data/local/tmp path may only appear in the private-prefix
 # declaration (and its explanatory comment).
 for f in exp.c ksu_boot.c ksu_boot.h; do
-    if grep -n '/data/local/tmp/' "$ROOT/src/cve99491/$f" 2>/dev/null | grep -v 'DITING_RUN_PREFIX' >/dev/null; then
+    if grep -n '/data/local/tmp/' "$ROOT/src/cve99491/$f" 2>/dev/null | grep -v 'CVE99491_RUN_PREFIX' >/dev/null; then
         die "$f uses a shared /data/local/tmp path"
     fi
 done
 
-for token in DITING_RUN_DIR DITING_SYMS DITING_KO DITING_LIBKSUD DITING_PACKAGE; do
-    grep -q "$token" "$ROOT/src/cve99491/exp.c" "$ROOT/src/cve99491/ksu_boot.c" 2>/dev/null \
-        || true
-done
-grep -q DITING_RUN_DIR "$ROOT/src/cve99491/exp.c" || die "exp.c missing DITING_RUN_DIR"
-grep -q DITING_RUN_DIR "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing DITING_RUN_DIR"
-grep -q DITING_SYMS "$ROOT/src/cve99491/exp.c" || die "exp.c missing DITING_SYMS"
-grep -q DITING_SYMS "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing DITING_SYMS"
-grep -q DITING_KO "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing DITING_KO"
-grep -q DITING_LIBKSUD "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing DITING_LIBKSUD"
-grep -q DITING_PACKAGE "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing DITING_PACKAGE"
+grep -q CVE99491_RUN_DIR "$ROOT/src/cve99491/exp.c" || die "exp.c missing CVE99491_RUN_DIR"
+grep -q CVE99491_RUN_DIR "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing CVE99491_RUN_DIR"
+grep -q CVE99491_SYMS "$ROOT/src/cve99491/exp.c" || die "exp.c missing CVE99491_SYMS"
+grep -q CVE99491_SYMS "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing CVE99491_SYMS"
+grep -q CVE99491_KO "$ROOT/src/cve99491/exp.c" || die "exp.c missing CVE99491_KO"
+grep -q CVE99491_KO "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing CVE99491_KO"
+grep -q CVE99491_LIBKSUD "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing CVE99491_LIBKSUD"
+grep -q CVE99491_PACKAGE "$ROOT/src/cve99491/ksu_boot.c" || die "ksu_boot.c missing CVE99491_PACKAGE"
 
 # Exploit invariants must still be present in the pinned source.
 grep -q 'static int direct_uaf_write(unsigned long long target' "$ROOT/src/cve99491/exp.c" \
@@ -79,7 +76,7 @@ if [ -n "$UPSTREAM" ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then
-    echo "[-] Diting source verification failed" >&2
+    echo "[-] Garnet/Diting source verification failed" >&2
     exit 1
 fi
-echo "[+] Diting source and assets verified"
+echo "[+] Garnet/Diting source and assets verified"

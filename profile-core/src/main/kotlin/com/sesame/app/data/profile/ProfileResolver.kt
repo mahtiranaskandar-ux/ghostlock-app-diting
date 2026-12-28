@@ -28,38 +28,38 @@ object ProfileResolver {
     const val TimerKey = "timer"
     const val GhostlockKey = "ghostlock"
     const val KernelKey = "kernel"
-    const val DitingKey = "diting"
-    const val DitingRootserverKey = "rootserver"
-    const val DitingKsuHandoffKey = "ksu_handoff"
+    const val Cve99491Key = "cve99491"
+    const val Cve99491RootserverKey = "rootserver"
+    const val Cve99491KsuHandoffKey = "ksu_handoff"
 
     /**
-     * The optional top-level Diting declaration. Absent or `null` means the
+     * The optional top-level Garnet/Diting declaration. Absent or `null` means the
      * engine is disabled; an object carries exactly the two boolean variant
      * flags. It never enters [pipelineOrder] or [requiresW1].
      */
-    data class DitingBlock(
+    data class Cve99491Block(
         val rootserver: Boolean,
         val ksuHandoff: Boolean,
     ) {
         val anyEnabled: Boolean get() = rootserver || ksuHandoff
 
         companion object {
-            private val Keys = setOf(DitingRootserverKey, DitingKsuHandoffKey)
+            private val Keys = setOf(Cve99491RootserverKey, Cve99491KsuHandoffKey)
 
             /** Fail-closed parse: only an exact two-boolean object is a block. */
-            fun parse(value: Any?): DitingBlock? {
+            fun parse(value: Any?): Cve99491Block? {
                 val map = value as? Map<*, *> ?: return null
                 if (map.keys != Keys) return null
-                val rootserver = map[DitingRootserverKey] as? Boolean ?: return null
-                val ksuHandoff = map[DitingKsuHandoffKey] as? Boolean ?: return null
-                return DitingBlock(rootserver, ksuHandoff)
+                val rootserver = map[Cve99491RootserverKey] as? Boolean ?: return null
+                val ksuHandoff = map[Cve99491KsuHandoffKey] as? Boolean ?: return null
+                return Cve99491Block(rootserver, ksuHandoff)
             }
         }
     }
 
-    /** The document's optional Diting block, or null when absent/null/malformed. */
-    fun ditingBlock(document: Map<*, *>): DitingBlock? =
-        DitingBlock.parse(document[DitingKey])
+    /** The document's optional Garnet/Diting block, or null when absent/null/malformed. */
+    fun cve99491Block(document: Map<*, *>): Cve99491Block? =
+        Cve99491Block.parse(document[Cve99491Key])
 
     /** True when [document] is the cleaned shape rather than the old layout. */
     fun isCleanedShape(document: Map<String, Any?>): Boolean =

@@ -17,8 +17,8 @@ import com.sesame.app.R
 import com.sesame.app.RunStatusService
 import com.sesame.app.data.BundledModule
 import com.sesame.app.data.CarrierNodes
-import com.sesame.app.data.Diting99491
-import com.sesame.app.data.DitingPreflight
+import com.sesame.app.data.Cve99491
+import com.sesame.app.data.Cve99491Preflight
 import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
 import com.sesame.app.data.ScratchInAnchor
@@ -37,14 +37,14 @@ import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.CrashEvidenceInfo
-import com.sesame.app.domain.model.DitingCommandResult
-import com.sesame.app.domain.model.DitingPhase
-import com.sesame.app.domain.model.DitingPreflightFailure
-import com.sesame.app.domain.model.DitingPreflightResult
-import com.sesame.app.domain.model.DitingRunResult
-import com.sesame.app.domain.model.DitingSessionSnapshot
-import com.sesame.app.domain.model.DitingStopResult
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491CommandResult
+import com.sesame.app.domain.model.Cve99491Phase
+import com.sesame.app.domain.model.Cve99491PreflightFailure
+import com.sesame.app.domain.model.Cve99491PreflightResult
+import com.sesame.app.domain.model.Cve99491RunResult
+import com.sesame.app.domain.model.Cve99491SessionSnapshot
+import com.sesame.app.domain.model.Cve99491StopResult
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.ExtractAnswer
 import com.sesame.app.domain.model.ExtractPlanOption
 import com.sesame.app.domain.model.ExtractProbe
@@ -200,7 +200,7 @@ private val ToneTag = Regex("<(b|k|s|-)> ")
 private const val MaxReplayedLogLines = 4000
 
 /** Bound the root-command output mirrored into the in-memory log sheet. */
-private const val MaxDitingCommandLogLines = 200
+private const val MaxCve99491CommandLogLines = 200
 
 /** Logcat tag for the debug-only derivation check (`derive_test`). */
 private const val DeriveTestTag = "GhostlockDerive"
@@ -264,8 +264,8 @@ class GhostlockViewModel(
         override fun openParameters() = onOpenParameters()
         override fun selectBuiltinAuto() = onSelectBuiltinProfile(null)
         override fun clearImport() = onClearExternalProfile()
-        override fun openDitingCommand() = this@GhostlockViewModel.openDitingCommandDialog()
-        override fun stopDiting() = this@GhostlockViewModel.stopDitingRun()
+        override fun openCve99491Command() = this@GhostlockViewModel.openCve99491CommandDialog()
+        override fun stopCve99491() = this@GhostlockViewModel.stopCve99491Run()
     }
 
     private val runSettingsActionsImpl = object : RunSettingsActions {
@@ -557,8 +557,8 @@ class GhostlockViewModel(
                         module = config.module,
                         moduleAssetVerified = moduleAssetVerified,
                         moduleManager = moduleManager,
-                        ditingRootserverAvailable = config.ditingRootserverAvailable,
-                        ditingKsuHandoffAvailable = config.ditingKsuHandoffAvailable,
+                        cve99491RootserverAvailable = config.cve99491RootserverAvailable,
+                        cve99491KsuHandoffAvailable = config.cve99491KsuHandoffAvailable,
                     ),
                 ),
             )
@@ -1346,8 +1346,8 @@ class GhostlockViewModel(
                         dirtyFragSelectable = config.dirtyFragSelectable,
                         dirtyFragOn = config.dirtyFragOn,
                         pipelineOrder = config.pipelineOrder,
-                        ditingRootserverAvailable = config.ditingRootserverAvailable,
-                        ditingKsuHandoffAvailable = config.ditingKsuHandoffAvailable,
+                        cve99491RootserverAvailable = config.cve99491RootserverAvailable,
+                        cve99491KsuHandoffAvailable = config.cve99491KsuHandoffAvailable,
                     ),
                 ),
             )
@@ -1385,10 +1385,10 @@ class GhostlockViewModel(
 
     fun onRun() {
         val route = resolvedProfile?.selectedRoute
-        val diting = DitingVariant.ofRoute(route)
+        val cve99491 = Cve99491Variant.ofRoute(route)
         when {
             route == Timer98260.BLOCK_KEY -> onRunTimer()
-            diting != null -> onRunDiting(diting)
+            cve99491 != null -> onRunCve99491(cve99491)
             else -> runExploit()
         }
     }
@@ -1430,19 +1430,19 @@ class GhostlockViewModel(
     ) {
         val snapshot = kernelSnapshot ?: return
         val release = snapshot.kernelRelease
-        val diting = DitingVariant.ofRoute(backend)
+        val cve99491 = Cve99491Variant.ofRoute(backend)
         val selected = when {
             backend == Timer98260.BLOCK_KEY -> Timer98260.BLOCK_KEY
-            diting != null -> backend
+            cve99491 != null -> backend
             else -> syscall
         }
         if (selected == null) return
         viewModelScope.launch(Dispatchers.IO) {
             var routeStored = true
             /* GhostLock's syscall/carrier/lock/DirtyFrag choices remain the
-             * native editor's state. A Diting pick never rewrites them and is
+             * native editor's state. A Garnet/Diting pick never rewrites them and is
              * never saved as a syscall. */
-            if (syscall != null && diting == null) {
+            if (syscall != null && cve99491 == null) {
                 routeStored = runCatching {
                     profileController.selectRoute(release, syscall)
                 }.getOrDefault(false)
@@ -1458,19 +1458,19 @@ class GhostlockViewModel(
             }
             runCatching { profileController.selectRoute(release, selected) }
             withContext(Dispatchers.Main) {
-                if (!routeStored && syscall != null && diting == null) {
+                if (!routeStored && syscall != null && cve99491 == null) {
                     appendLog("route: $syscall is not viable; using the default")
                 }
                 appendLog("route: $selected")
-                if (diting == null && syscall != null && carrier != null &&
+                if (cve99491 == null && syscall != null && carrier != null &&
                     selected != Timer98260.BLOCK_KEY
                 ) {
                     appendLog("carrier: $syscall $carrier")
                 }
-                if (diting == null && lockSource != null && selected != Timer98260.BLOCK_KEY) {
+                if (cve99491 == null && lockSource != null && selected != Timer98260.BLOCK_KEY) {
                     appendLog("lock source: $lockSource")
                 }
-                if (diting == null && dirtyFragOn != null) {
+                if (cve99491 == null && dirtyFragOn != null) {
                     appendLog(
                         "pipeline: dirtyfrag " +
                             if (dirtyFragOn) "on" else "off (GhostLock only)",
@@ -1678,13 +1678,13 @@ class GhostlockViewModel(
         }
     }
 
-    /* ---- Diting/Garnet CVE-2026-99491 routes (exact release only) ---- */
+    /* ---- Garnet/Diting CVE-2026-99491 routes (exact release only) ---- */
 
-    private fun updateDitingSession(
-        transform: (DitingSessionSnapshot) -> DitingSessionSnapshot,
+    private fun updateCve99491Session(
+        transform: (Cve99491SessionSnapshot) -> Cve99491SessionSnapshot,
     ) {
         mutableState.update { state ->
-            state.copy(session = state.session.copy(diting = transform(state.session.diting)))
+            state.copy(session = state.session.copy(cve99491 = transform(state.session.cve99491)))
         }
     }
 
@@ -1706,134 +1706,134 @@ class GhostlockViewModel(
         }
     }
 
-    private fun showDitingRebootNotice(message: String? = null) {
-        val base = application.getString(R.string.diting_reboot_first_message)
+    private fun showCve99491RebootNotice(message: String? = null) {
+        val base = application.getString(R.string.cve99491_reboot_first_message)
         showTextNotice(
-            R.string.diting_reboot_first_title,
+            R.string.cve99491_reboot_first_title,
             if (message.isNullOrBlank()) base else "$base\n$message",
         )
     }
 
-    private fun ditingFailureMessageRes(failure: DitingPreflightFailure): Int = when (failure) {
-        DitingPreflightFailure.RELEASE_MISMATCH -> R.string.diting_failure_release_mismatch
-        DitingPreflightFailure.ROUTE_NOT_DECLARED -> R.string.diting_failure_route_not_declared
-        DitingPreflightFailure.SHIZUKU_NOT_READY -> R.string.diting_failure_shizuku_not_ready
-        DitingPreflightFailure.SHELL_ENVIRONMENT_INVALID ->
-            R.string.diting_failure_shell_environment_invalid
-        DitingPreflightFailure.SELINUX_NOT_ENFORCING -> R.string.diting_failure_selinux_not_enforcing
-        DitingPreflightFailure.UPTIME_TOO_LOW -> R.string.diting_failure_uptime_too_low
-        DitingPreflightFailure.BOOT_ID_UNREADABLE -> R.string.diting_failure_boot_id_unreadable
-        DitingPreflightFailure.TRACEFS_DENIED -> R.string.diting_failure_tracefs_denied
-        DitingPreflightFailure.UHID_MISSING -> R.string.diting_failure_uhid_missing
-        DitingPreflightFailure.KSU_ALREADY_LOADED -> R.string.diting_failure_ksu_already_loaded
-        DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE ->
-            R.string.diting_failure_ksu_manager_unavailable
-        DitingPreflightFailure.KSU_PAYLOAD_MISSING -> R.string.diting_failure_ksu_payload_missing
-        DitingPreflightFailure.SYMS_ASSET_INVALID -> R.string.diting_failure_syms_asset_invalid
+    private fun cve99491FailureMessageRes(failure: Cve99491PreflightFailure): Int = when (failure) {
+        Cve99491PreflightFailure.RELEASE_MISMATCH -> R.string.cve99491_failure_release_mismatch
+        Cve99491PreflightFailure.ROUTE_NOT_DECLARED -> R.string.cve99491_failure_route_not_declared
+        Cve99491PreflightFailure.SHIZUKU_NOT_READY -> R.string.cve99491_failure_shizuku_not_ready
+        Cve99491PreflightFailure.SHELL_ENVIRONMENT_INVALID ->
+            R.string.cve99491_failure_shell_environment_invalid
+        Cve99491PreflightFailure.SELINUX_NOT_ENFORCING -> R.string.cve99491_failure_selinux_not_enforcing
+        Cve99491PreflightFailure.UPTIME_TOO_LOW -> R.string.cve99491_failure_uptime_too_low
+        Cve99491PreflightFailure.BOOT_ID_UNREADABLE -> R.string.cve99491_failure_boot_id_unreadable
+        Cve99491PreflightFailure.TRACEFS_DENIED -> R.string.cve99491_failure_tracefs_denied
+        Cve99491PreflightFailure.UHID_MISSING -> R.string.cve99491_failure_uhid_missing
+        Cve99491PreflightFailure.KSU_ALREADY_LOADED -> R.string.cve99491_failure_ksu_already_loaded
+        Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE ->
+            R.string.cve99491_failure_ksu_manager_unavailable
+        Cve99491PreflightFailure.KSU_PAYLOAD_MISSING -> R.string.cve99491_failure_ksu_payload_missing
+        Cve99491PreflightFailure.SYMS_ASSET_INVALID -> R.string.cve99491_failure_syms_asset_invalid
     }
 
-    private fun showDitingPreflightBlocked(blocked: DitingPreflightResult.Blocked) {
-        if (blocked.failure == DitingPreflightFailure.SHIZUKU_NOT_READY) {
+    private fun showCve99491PreflightBlocked(blocked: Cve99491PreflightResult.Blocked) {
+        if (blocked.failure == Cve99491PreflightFailure.SHIZUKU_NOT_READY) {
             /* Match the timer route's install / start / grant guidance; the
-             * Diting preflight itself remains the authority on the refusal. */
+             * Garnet/Diting preflight itself remains the authority on the refusal. */
             val status = runCatching { repository.shizukuShellStatus() }
                 .getOrDefault(ShizukuStatus.NOT_RUNNING)
             val installed = runCatching { repository.shizukuInstalled() }.getOrDefault(false)
             when (timerShizukuBlocker(status, installed)) {
                 TimerShizukuBlocker.MISSING -> showTextNotice(
                     R.string.timer_shizuku_missing_title,
-                    application.getString(R.string.diting_shizuku_missing_message),
+                    application.getString(R.string.cve99491_shizuku_missing_message),
                     docUrl = SHIZUKU_URL,
                 )
 
                 TimerShizukuBlocker.NOT_RUNNING -> showTextNotice(
                     R.string.timer_shizuku_not_running_title,
-                    application.getString(R.string.diting_shizuku_not_running_message),
+                    application.getString(R.string.cve99491_shizuku_not_running_message),
                 )
 
                 TimerShizukuBlocker.PERMISSION -> showTextNotice(
                     R.string.timer_shizuku_permission_title,
-                    application.getString(R.string.diting_shizuku_permission_message),
+                    application.getString(R.string.cve99491_shizuku_permission_message),
                 )
 
                 null -> showTextNotice(
-                    R.string.diting_preflight_title,
-                    application.getString(ditingFailureMessageRes(blocked.failure)),
+                    R.string.cve99491_preflight_title,
+                    application.getString(cve99491FailureMessageRes(blocked.failure)),
                 )
             }
             return
         }
-        val base = application.getString(ditingFailureMessageRes(blocked.failure))
+        val base = application.getString(cve99491FailureMessageRes(blocked.failure))
         val detail = blocked.reasons.filter { it.isNotBlank() }.joinToString("\n")
         showTextNotice(
-            R.string.diting_preflight_title,
+            R.string.cve99491_preflight_title,
             if (detail.isEmpty()) base else "$base\n$detail",
         )
     }
 
-    private fun onRunDiting(variant: DitingVariant) {
+    private fun onRunCve99491(variant: Cve99491Variant) {
         kernelSnapshot ?: return
-        if (!repository.ditingRunAllowed()) {
+        if (!repository.cve99491RunAllowed()) {
             appendLog("<s> a Garnet/Diting attempt already ran on this boot; reboot before retrying")
-            updateDitingSession {
+            updateCve99491Session {
                 it.copy(
-                    phase = DitingPhase.NEEDS_REBOOT,
+                    phase = Cve99491Phase.NEEDS_REBOOT,
                     variant = variant,
                     rootActive = false,
                     handoffComplete = false,
                     canRunCommand = false,
-                    message = application.getString(R.string.diting_reboot_first_message),
+                    message = application.getString(R.string.cve99491_reboot_first_message),
                 )
             }
-            showDitingRebootNotice()
+            showCve99491RebootNotice()
             return
         }
         viewModelScope.launch {
             val preflight = runCatching {
-                withContext(Dispatchers.IO) { repository.preflightDiting(variant) }
+                withContext(Dispatchers.IO) { repository.preflightCve99491(variant) }
             }.getOrElse { error ->
                 appendLog("<s> Garnet/Diting pre-flight failed: ${error.message}")
                 showTextNotice(
-                    R.string.diting_preflight_title,
-                    error.message ?: "Diting pre-flight failed",
+                    R.string.cve99491_preflight_title,
+                    error.message ?: "Garnet/Diting pre-flight failed",
                 )
                 return@launch
             }
             val passed = when (preflight) {
-                is DitingPreflightResult.Blocked -> {
+                is Cve99491PreflightResult.Blocked -> {
                     appendLog(
                         "<s> Garnet/Diting pre-flight blocked: " +
-                            DitingPreflight.failureMessage(preflight.failure),
+                            Cve99491Preflight.failureMessage(preflight.failure),
                     )
                     preflight.reasons.forEach { appendLog("<s> $it") }
-                    showDitingPreflightBlocked(preflight)
+                    showCve99491PreflightBlocked(preflight)
                     return@launch
                 }
 
-                is DitingPreflightResult.Passed -> preflight
+                is Cve99491PreflightResult.Passed -> preflight
             }
-            if (!repository.ditingRunAllowed()) {
+            if (!repository.cve99491RunAllowed()) {
                 appendLog("<s> a Garnet/Diting attempt already ran on this boot; reboot before retrying")
-                updateDitingSession {
+                updateCve99491Session {
                     it.copy(
-                        phase = DitingPhase.NEEDS_REBOOT,
+                        phase = Cve99491Phase.NEEDS_REBOOT,
                         variant = variant,
                         rootActive = false,
                         handoffComplete = false,
                         canRunCommand = false,
-                        message = application.getString(R.string.diting_reboot_first_message),
+                        message = application.getString(R.string.cve99491_reboot_first_message),
                     )
                 }
-                showDitingRebootNotice()
+                showCve99491RebootNotice()
                 return@launch
             }
             if (!beginOperation()) return@launch
             clearLog()
             passed.appList?.let { appendLog("<k> handoff: $it") }
             send(GhostlockEffect.KeepScreenAwake(true))
-            updateDitingSession {
-                DitingSessionSnapshot(
-                    phase = DitingPhase.STARTING,
+            updateCve99491Session {
+                Cve99491SessionSnapshot(
+                    phase = Cve99491Phase.STARTING,
                     variant = variant,
                     rootActive = false,
                     handoffComplete = false,
@@ -1854,7 +1854,7 @@ class GhostlockViewModel(
                 application,
                 application.getString(R.string.run_notif_running_text),
             )
-            val variantLabel = if (variant == DitingVariant.KSU_HANDOFF) {
+            val variantLabel = if (variant == Cve99491Variant.KSU_HANDOFF) {
                 "Garnet/Diting KernelSU handoff"
             } else {
                 "Garnet/Diting temporary rootserver"
@@ -1867,7 +1867,7 @@ class GhostlockViewModel(
             withContext(Dispatchers.IO) {
                 try {
                     val result = runCatching {
-                        repository.runDiting(
+                        repository.runCve99491(
                             variant,
                             passed.bootId,
                             passed.ksuPlan,
@@ -1875,62 +1875,62 @@ class GhostlockViewModel(
                         )
                     }.getOrElse { error ->
                         appendLog("<s> error: ${error.message}")
-                        DitingRunResult(
+                        Cve99491RunResult(
                             code = 1,
-                            message = error.message ?: "Diting run failed",
+                            message = error.message ?: "Garnet/Diting run failed",
                         )
                     }
                     val success = result.code == 0 && result.proofOk
                     appendLog(
                         when {
-                            success && variant == DitingVariant.ROOTSERVER ->
+                            success && variant == Cve99491Variant.ROOTSERVER ->
                                 "result: Garnet/Diting rootserver active (uid=0 verified)"
                             success ->
                                 "result: Garnet/Diting KernelSU handoff complete (uid=0 verified)"
-                            result.code == com.sesame.app.data.DitingRunContract.NOT_STARTED ->
+                            result.code == com.sesame.app.data.Cve99491RunContract.NOT_STARTED ->
                                 "result: Garnet/Diting did not start: ${result.message}"
-                            result.code == com.sesame.app.data.DitingRunContract.REFUSED ->
+                            result.code == com.sesame.app.data.Cve99491RunContract.REFUSED ->
                                 "result: Garnet/Diting refused: ${result.message}"
                             else ->
                                 "result: Garnet/Diting failed: ${result.message}"
                         },
                     )
                     appendLog("exit code=${result.code}")
-                    finishRunStatus(result.code, ditingOutcome = success)
+                    finishRunStatus(result.code, cve99491Outcome = success)
                     if (success) {
-                        updateDitingSession { current ->
+                        updateCve99491Session { current ->
                             current.copy(
-                                phase = if (variant == DitingVariant.ROOTSERVER) {
-                                    DitingPhase.ROOT_ACTIVE
+                                phase = if (variant == Cve99491Variant.ROOTSERVER) {
+                                    Cve99491Phase.ROOT_ACTIVE
                                 } else {
-                                    DitingPhase.HANDOFF_DONE
+                                    Cve99491Phase.HANDOFF_DONE
                                 },
                                 variant = variant,
-                                rootActive = variant == DitingVariant.ROOTSERVER,
-                                handoffComplete = variant == DitingVariant.KSU_HANDOFF,
-                                canRunCommand = variant == DitingVariant.ROOTSERVER,
+                                rootActive = variant == Cve99491Variant.ROOTSERVER,
+                                handoffComplete = variant == Cve99491Variant.KSU_HANDOFF,
+                                canRunCommand = variant == Cve99491Variant.ROOTSERVER,
                                 message = result.message,
                             )
                         }
                     } else {
                         when (result.code) {
-                            com.sesame.app.data.DitingRunContract.NOT_STARTED -> {
+                            com.sesame.app.data.Cve99491RunContract.NOT_STARTED -> {
                                 /* The service refused before launching the
                                  * binary (and cleared the boot pref): clean
                                  * Idle, with the reason in a notice. */
-                                updateDitingSession {
-                                    DitingSessionSnapshot(
-                                        phase = DitingPhase.IDLE,
+                                updateCve99491Session {
+                                    Cve99491SessionSnapshot(
+                                        phase = Cve99491Phase.IDLE,
                                         variant = variant,
                                         message = result.message,
                                     )
                                 }
                                 showTextNotice(
-                                    R.string.diting_preflight_title,
+                                    R.string.cve99491_preflight_title,
                                     result.message.ifBlank {
                                         application.getString(
-                                            ditingFailureMessageRes(
-                                                DitingPreflightFailure.SHIZUKU_NOT_READY,
+                                            cve99491FailureMessageRes(
+                                                Cve99491PreflightFailure.SHIZUKU_NOT_READY,
                                             ),
                                         )
                                     },
@@ -1938,9 +1938,9 @@ class GhostlockViewModel(
                             }
 
                             else -> {
-                                updateDitingSession { current ->
+                                updateCve99491Session { current ->
                                     current.copy(
-                                        phase = DitingPhase.NEEDS_REBOOT,
+                                        phase = Cve99491Phase.NEEDS_REBOOT,
                                         variant = variant,
                                         rootActive = false,
                                         handoffComplete = false,
@@ -1948,13 +1948,13 @@ class GhostlockViewModel(
                                         message = result.message,
                                     )
                                 }
-                                showDitingRebootNotice(result.message)
+                                showCve99491RebootNotice(result.message)
                             }
                         }
                     }
                 } finally {
                     if (mutableState.value.session.run.status == RunStatus.Running) {
-                        finishRunStatus(-1, ditingOutcome = false)
+                        finishRunStatus(-1, cve99491Outcome = false)
                     }
                     endOperation()
                     send(GhostlockEffect.KeepScreenAwake(false))
@@ -1963,27 +1963,27 @@ class GhostlockViewModel(
         }
     }
 
-    fun openDitingCommandDialog() {
-        val snapshot = state.value.session.diting
+    fun openCve99491CommandDialog() {
+        val snapshot = state.value.session.cve99491
         if (!snapshot.rootActive || !snapshot.canRunCommand) return
-        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
+        if (state.value.overlay.cve99491Busy || state.value.session.run.running) return
         mutableState.update {
             it.copy(
-                overlay = it.overlay.copy(dialog = AppDialog.DitingCommand()),
+                overlay = it.overlay.copy(dialog = AppDialog.Cve99491Command()),
             )
         }
     }
 
-    private fun submitDitingCommand(dialog: AppDialog.DitingCommand, value: String) {
-        val snapshot = state.value.session.diting
+    private fun submitCve99491Command(dialog: AppDialog.Cve99491Command, value: String) {
+        val snapshot = state.value.session.cve99491
         if (!snapshot.rootActive || !snapshot.canRunCommand) {
             dismissDialog()
             return
         }
-        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
+        if (state.value.overlay.cve99491Busy || state.value.session.run.running) return
         val command = value.trimEnd('\r', '\n')
-        if (!Diting99491.isValidCommand(command)) {
-            send(GhostlockEffect.ToastText(application.getString(R.string.diting_command_invalid)))
+        if (!Cve99491.isValidCommand(command)) {
+            send(GhostlockEffect.ToastText(application.getString(R.string.cve99491_command_invalid)))
             mutableState.update { current ->
                 current.copy(
                     overlay = current.overlay.copy(dialog = dialog.copy(value = value)),
@@ -1993,20 +1993,20 @@ class GhostlockViewModel(
         }
         dismissDialog()
         mutableState.update {
-            it.copy(overlay = it.overlay.copy(ditingBusy = true))
+            it.copy(overlay = it.overlay.copy(cve99491Busy = true))
         }
         viewModelScope.launch {
             try {
                 appendLog("<b> root command: $command")
                 val result = runCatching {
-                    withContext(Dispatchers.IO) { repository.ditingCommand(command) }
+                    withContext(Dispatchers.IO) { repository.cve99491Command(command) }
                 }.getOrElse { error ->
-                    DitingCommandResult(
+                    Cve99491CommandResult(
                         ok = false,
-                        message = error.message ?: "Diting command failed",
+                        message = error.message ?: "Garnet/Diting command failed",
                     )
                 }
-                appendDitingCommandResult(result)
+                appendCve99491CommandResult(result)
                 if (result.ok) {
                     val first = result.output.lineSequence()
                         .map { it.trim() }
@@ -2018,22 +2018,22 @@ class GhostlockViewModel(
                         else -> "root command exit=${result.exitCode}" +
                             (first?.let { " · $it" }.orEmpty())
                     }
-                    updateDitingSession {
-                        it.copy(phase = DitingPhase.ROOT_ACTIVE, message = summary)
+                    updateCve99491Session {
+                        it.copy(phase = Cve99491Phase.ROOT_ACTIVE, message = summary)
                     }
-                } else if (ditingSessionEnded(result.message)) {
-                    updateDitingSession {
+                } else if (cve99491SessionEnded(result.message)) {
+                    updateCve99491Session {
                         it.copy(
-                            phase = DitingPhase.NEEDS_REBOOT,
+                            phase = Cve99491Phase.NEEDS_REBOOT,
                             rootActive = false,
                             handoffComplete = false,
                             canRunCommand = false,
                             message = result.message,
                         )
                     }
-                    showDitingRebootNotice(result.message)
+                    showCve99491RebootNotice(result.message)
                 } else {
-                    updateDitingSession {
+                    updateCve99491Session {
                         it.copy(
                             message = result.message.ifBlank {
                                 "root command exit=${result.exitCode}"
@@ -2043,18 +2043,18 @@ class GhostlockViewModel(
                 }
             } finally {
                 mutableState.update {
-                    it.copy(overlay = it.overlay.copy(ditingBusy = false))
+                    it.copy(overlay = it.overlay.copy(cve99491Busy = false))
                 }
             }
         }
     }
 
-    private fun appendDitingCommandResult(result: DitingCommandResult) {
+    private fun appendCve99491CommandResult(result: Cve99491CommandResult) {
         if (result.status.isNotBlank()) appendLog("status: ${result.status}")
         val lines = result.output.lineSequence().filter { it.isNotBlank() }.toList()
-        lines.take(MaxDitingCommandLogLines).forEach { appendLog(it) }
-        if (lines.size > MaxDitingCommandLogLines) {
-            appendLog("… ${lines.size - MaxDitingCommandLogLines} more output line(s)")
+        lines.take(MaxCve99491CommandLogLines).forEach { appendLog(it) }
+        if (lines.size > MaxCve99491CommandLogLines) {
+            appendLog("… ${lines.size - MaxCve99491CommandLogLines} more output line(s)")
         }
         if (result.ok) {
             appendLog("exit code=${result.exitCode ?: 0}")
@@ -2076,50 +2076,50 @@ class GhostlockViewModel(
         }
     }
 
-    private fun ditingSessionEnded(message: String): Boolean {
+    private fun cve99491SessionEnded(message: String): Boolean {
         val lower = message.lowercase(Locale.US)
-        return lower.contains("no active diting rootserver session") ||
+        return lower.contains("no active garnet/diting rootserver session") ||
             lower.contains("boot_id changed") ||
             lower.contains("ttl elapsed") ||
             lower.contains("rootserver exited before replying") ||
             lower.contains("rootserver session ended")
     }
 
-    fun stopDitingRun() {
-        val snapshot = state.value.session.diting
-        if (!snapshot.rootActive && snapshot.phase != DitingPhase.ROOT_ACTIVE) return
-        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
-        updateDitingSession {
+    fun stopCve99491Run() {
+        val snapshot = state.value.session.cve99491
+        if (!snapshot.rootActive && snapshot.phase != Cve99491Phase.ROOT_ACTIVE) return
+        if (state.value.overlay.cve99491Busy || state.value.session.run.running) return
+        updateCve99491Session {
             it.copy(
-                phase = DitingPhase.STOPPING,
+                phase = Cve99491Phase.STOPPING,
                 canRunCommand = false,
                 message = "",
             )
         }
         mutableState.update {
-            it.copy(overlay = it.overlay.copy(ditingBusy = true))
+            it.copy(overlay = it.overlay.copy(cve99491Busy = true))
         }
         viewModelScope.launch {
             try {
                 val result = runCatching {
-                    withContext(Dispatchers.IO) { repository.stopDiting() }
+                    withContext(Dispatchers.IO) { repository.stopCve99491() }
                 }.getOrElse { error ->
-                    DitingStopResult(false, error.message ?: "Diting stop failed")
+                    Cve99491StopResult(false, error.message ?: "Garnet/Diting stop failed")
                 }
                 if (result.ok) {
-                    updateDitingSession { current ->
-                        DitingSessionSnapshot(
-                            phase = DitingPhase.IDLE,
+                    updateCve99491Session { current ->
+                        Cve99491SessionSnapshot(
+                            phase = Cve99491Phase.IDLE,
                             variant = current.variant,
                             message = result.message,
                         )
                     }
                     appendLog("<k> Garnet/Diting rootserver stopped: ${result.message}")
-                    send(GhostlockEffect.Toast(R.string.diting_stop_done))
+                    send(GhostlockEffect.Toast(R.string.cve99491_stop_done))
                 } else {
-                    updateDitingSession { current ->
+                    updateCve99491Session { current ->
                         current.copy(
-                            phase = DitingPhase.NEEDS_REBOOT,
+                            phase = Cve99491Phase.NEEDS_REBOOT,
                             rootActive = false,
                             handoffComplete = false,
                             canRunCommand = false,
@@ -2127,15 +2127,15 @@ class GhostlockViewModel(
                         )
                     }
                     appendLog("<s> Garnet/Diting stop failed: ${result.message}")
-                    val base = application.getString(R.string.diting_reboot_first_message)
+                    val base = application.getString(R.string.cve99491_reboot_first_message)
                     showTextNotice(
-                        R.string.diting_stop_failed_title,
+                        R.string.cve99491_stop_failed_title,
                         if (result.message.isBlank()) base else "$base\n${result.message}",
                     )
                 }
             } finally {
                 mutableState.update {
-                    it.copy(overlay = it.overlay.copy(ditingBusy = false))
+                    it.copy(overlay = it.overlay.copy(cve99491Busy = false))
                 }
             }
         }
@@ -2422,13 +2422,13 @@ class GhostlockViewModel(
 
     /**
      * Terminal run status for the sheet footer and the result notification.
-     * [ditingOutcome] is non-null only for a Diting/Garnet run: its success is
+     * [cve99491Outcome] is non-null only for a Garnet/Diting run: its success is
      * the service's proof gate, not the native/timer log markers.
      */
-    private fun finishRunStatus(code: Int, ditingOutcome: Boolean? = null) {
+    private fun finishRunStatus(code: Int, cve99491Outcome: Boolean? = null) {
         val text = mutableState.value.session.run.logLines.joinToString("\n") { it.text }
         val dirtyfrag = text.contains("pipeline=dirtyfrag")
-        val rooted = ditingOutcome ?: (code == 0 && (
+        val rooted = cve99491Outcome ?: (code == 0 && (
             text.contains("KernelSU ready") ||
                 text.contains("root manager ready") ||
                 text.contains("HANDOFF-SUMMARY handoff=ok") ||
@@ -2439,7 +2439,7 @@ class GhostlockViewModel(
             ))
         val message = application.getString(
             when {
-                ditingOutcome == true -> R.string.run_notif_success_text_diting
+                cve99491Outcome == true -> R.string.run_notif_success_text_cve99491
                 code == TimerVerdict.LayoutLost -> R.string.timer_notif_layout_text
                 code == TimerVerdict.TimingMiss -> R.string.timer_notif_timing_text
                 code == RunVerdict.LayoutLost -> R.string.run_notif_layout_text
@@ -2461,7 +2461,7 @@ class GhostlockViewModel(
          * repairs them; when that load did not run or failed, only a reboot
          * does. The prompt is a safety net, not a run verdict: a completed run
          * whose fixup landed never shows it. */
-        if (ditingOutcome == null && RunSafety.needsRebootPrompt(text, code)) {
+        if (cve99491Outcome == null && RunSafety.needsRebootPrompt(text, code)) {
             appendLog("warning: the page-free W1 left SELinux policy capabilities modified; reboot to restore them")
             showNotice(R.string.reboot_recommended_title, R.string.reboot_recommended_message)
             RunStatusService.rebootRecommended(
@@ -3173,7 +3173,7 @@ class GhostlockViewModel(
         when (val dialog = state.overlay.dialog) {
             is AppDialog.Input ->
                 state.copy(overlay = state.overlay.copy(dialog = dialog.copy(value = value)))
-            is AppDialog.DitingCommand ->
+            is AppDialog.Cve99491Command ->
                 state.copy(overlay = state.overlay.copy(dialog = dialog.copy(value = value)))
             else -> state
         }
@@ -3181,8 +3181,8 @@ class GhostlockViewModel(
 
     fun onDialogConfirm(value: String) {
         val dialog = state.value.overlay.dialog
-        if (dialog is AppDialog.DitingCommand) {
-            submitDitingCommand(dialog, value)
+        if (dialog is AppDialog.Cve99491Command) {
+            submitCve99491Command(dialog, value)
             return
         }
         val selectUri = pendingSelectUri
@@ -3683,8 +3683,8 @@ class GhostlockViewModel(
                         module = loaded?.module,
                         moduleAssetVerified = moduleState.first,
                         moduleManager = moduleState.second,
-                        ditingRootserverAvailable = loaded?.ditingRootserverAvailable ?: false,
-                        ditingKsuHandoffAvailable = loaded?.ditingKsuHandoffAvailable ?: false,
+                        cve99491RootserverAvailable = loaded?.cve99491RootserverAvailable ?: false,
+                        cve99491KsuHandoffAvailable = loaded?.cve99491KsuHandoffAvailable ?: false,
                     ),
                 ),
                 report = it.report.copy(

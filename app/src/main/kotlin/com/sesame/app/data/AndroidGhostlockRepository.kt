@@ -18,13 +18,13 @@ import com.sesame.app.BuildInfo
 import com.sesame.app.domain.model.AppListPermissionState
 import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.DebugSettings
-import com.sesame.app.domain.model.DitingCommandResult
-import com.sesame.app.domain.model.DitingKsuPlan
-import com.sesame.app.domain.model.DitingPreflightFailure
-import com.sesame.app.domain.model.DitingPreflightResult
-import com.sesame.app.domain.model.DitingRunResult
-import com.sesame.app.domain.model.DitingStopResult
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.domain.model.Cve99491CommandResult
+import com.sesame.app.domain.model.Cve99491KsuPlan
+import com.sesame.app.domain.model.Cve99491PreflightFailure
+import com.sesame.app.domain.model.Cve99491PreflightResult
+import com.sesame.app.domain.model.Cve99491RunResult
+import com.sesame.app.domain.model.Cve99491StopResult
+import com.sesame.app.domain.model.Cve99491Variant
 import com.sesame.app.domain.model.HandoffKind
 import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.HandoffTarget
@@ -1237,7 +1237,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         code
     }
 
-    /* ---- Diting/Garnet CVE-2026-99491 (exact release only) ---- */
+    /* ---- Garnet/Diting CVE-2026-99491 (exact release only) ---- */
 
     private fun readBoundedAsset(path: String, maxBytes: Int): ByteArray? = runCatching {
         appContext.assets.open(path).use { input ->
@@ -1255,100 +1255,99 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         }
     }.getOrNull()
 
-    private fun bundledSymsSha256(): String? =
-        readBoundedAsset(Diting99491.SYMS_ASSET, Diting99491.MAX_SYMS_BYTES)
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { Diting99491.sha256(it) }
+    private fun bundledSymsAvailable(): Boolean =
+        readBoundedAsset(Cve99491.SYMS_ASSET, Cve99491.MAX_SYMS_BYTES)
+            ?.isNotEmpty() == true
 
-    override suspend fun preflightDiting(variant: DitingVariant): DitingPreflightResult =
+    override suspend fun preflightCve99491(variant: Cve99491Variant): Cve99491PreflightResult =
         withContext(Dispatchers.IO) {
             val release = deviceRelease()
             val config = runCatching { profileController.load(release) }.getOrNull()
-            val symsSha = if (variant == DitingVariant.KSU_HANDOFF) {
-                bundledSymsSha256()
+            val symsAvailable = if (variant == Cve99491Variant.KSU_HANDOFF) {
+                bundledSymsAvailable()
             } else {
-                null
+                false
             }
             val shizukuReady = runCatching { shizukuRunner.status() }.getOrNull() ==
                 ShizukuStatus.READY
             val facts = if (shizukuReady) {
-                runCatching { shizukuRunner.diting().readFacts() }.getOrNull()
-                    ?.let { DitingShellFacts.decode(it) }
+                runCatching { shizukuRunner.cve99491().readFacts() }.getOrNull()
+                    ?.let { Cve99491ShellFacts.decode(it) }
             } else {
                 null
             }
-            if (variant != DitingVariant.KSU_HANDOFF) {
-                return@withContext DitingPreflight.evaluate(
-                    release, config, variant, facts, symsSha,
+            if (variant != Cve99491Variant.KSU_HANDOFF) {
+                return@withContext Cve99491Preflight.evaluate(
+                    release, config, variant, facts, symsAvailable,
                 )
             }
-            val prelim = DitingPreflight.evaluate(
-                release, config, variant, facts, symsSha,
+            val prelim = Cve99491Preflight.evaluate(
+                release, config, variant, facts, symsAvailable,
             )
             /* Everything before the payload check must pass before scanning;
              * a malformed/missing profile or a bad shell fact must not be
              * masked as a manager failure. */
-            if (prelim !is DitingPreflightResult.Blocked ||
-                prelim.failure != DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE
+            if (prelim !is Cve99491PreflightResult.Blocked ||
+                prelim.failure != Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE
             ) {
                 return@withContext prelim
             }
             val scan = try {
                 ManagerScanner.scan(appContext)
             } catch (error: Throwable) {
-                Log.w(LogTag, "diting: KSU detector failed", error)
-                return@withContext DitingPreflightResult.Blocked(
-                    DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE,
+                Log.w(LogTag, "cve99491: KSU detector failed", error)
+                return@withContext Cve99491PreflightResult.Blocked(
+                    Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE,
                     listOf("manager scan failed: ${error.javaClass.simpleName}"),
                 )
             }
             val currentKmi = ManagerScanner.currentKmi(release)
             Log.i(
                 LogTag,
-                "diting handoff: kmi=${currentKmi.value} source=${currentKmi.source}",
+                "cve99491 handoff: kmi=${currentKmi.value} source=${currentKmi.source}",
             )
             when (
-                val handoff = DitingHandoff.resolve(
+                val handoff = Cve99491Handoff.resolve(
                     scan,
                     currentKmi,
                     release,
                     selectedManagerPackage(),
                 )
             ) {
-                is DitingHandoff.Result.Ready -> DitingPreflight.evaluate(
-                    release, config, variant, facts, symsSha,
+                is Cve99491Handoff.Result.Ready -> Cve99491Preflight.evaluate(
+                    release, config, variant, facts, symsAvailable,
                     ksuPlan = handoff.plan,
                 )
-                is DitingHandoff.Result.Blocked -> DitingPreflight.evaluate(
-                    release, config, variant, facts, symsSha,
+                is Cve99491Handoff.Result.Blocked -> Cve99491Preflight.evaluate(
+                    release, config, variant, facts, symsAvailable,
                     ksuFailure = handoff.failure,
                     ksuReasons = handoff.reasons,
                 )
             }
         }
 
-    override suspend fun runDiting(
-        variant: DitingVariant,
+    override suspend fun runCve99491(
+        variant: Cve99491Variant,
         bootId: String,
-        ksuPlan: DitingKsuPlan?,
+        ksuPlan: Cve99491KsuPlan?,
         onLog: (String) -> Unit,
-    ): DitingRunResult = withContext(Dispatchers.IO) {
+    ): Cve99491RunResult = withContext(Dispatchers.IO) {
         val current = currentBootId()
         if (bootId.isBlank() || current == "unknown" || current != bootId) {
-            return@withContext DitingRunResult(
-                code = DitingRunContract.NOT_STARTED,
-                message = "boot_id changed before the Diting launch; rerun pre-flight",
+            return@withContext Cve99491RunResult(
+                code = Cve99491RunContract.NOT_STARTED,
+                message = "boot_id changed before the Garnet/Diting launch; rerun pre-flight",
             )
         }
-        if (!ditingRunAllowed()) {
-            return@withContext DitingRunResult(
-                code = DitingRunContract.REFUSED,
-                message = "a Diting attempt already ran on this boot; reboot before retrying",
+        if (!cve99491RunAllowed()) {
+            return@withContext Cve99491RunResult(
+                code = Cve99491RunContract.REFUSED,
+                message = "a Garnet/Diting attempt already ran on this boot; reboot before retrying",
             )
         }
-        if (variant == DitingVariant.KSU_HANDOFF && ksuPlan == null) {
-            return@withContext DitingRunResult(
-                code = DitingRunContract.NOT_STARTED,
+        if (variant == Cve99491Variant.KSU_HANDOFF && ksuPlan == null) {
+            return@withContext Cve99491RunResult(
+                code = Cve99491RunContract.NOT_STARTED,
                 message = "missing installed-manager KSU payload plan",
             )
         }
@@ -1356,19 +1355,18 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
          * the binary started still leaves this boot dirty. Only the service's
          * NOT_STARTED (refused before process launch) clears it below. */
         runCatching {
-            preferences.edit { putString(DitingRunContract.PrefDitingAttemptBoot, bootId) }
+            preferences.edit { putString(Cve99491RunContract.PrefCve99491AttemptBoot, bootId) }
         }
-        var result: DitingRunResult? = null
-        val entry = if (variant == DitingVariant.KSU_HANDOFF) "diting-ksu" else "diting"
+        var result: Cve99491RunResult? = null
+        val entry = if (variant == Cve99491Variant.KSU_HANDOFF) "cve99491-ksu" else "cve99491"
         withDebugAttackLog(entry, onLog) { archivedLog, _, _, writeSidecar ->
             val release = deviceRelease()
             archivedLog(
-                "<k> Diting/Garnet route=${variant.route} release=$release boot_id=$bootId",
+                "<k> Garnet/Diting route=${variant.route} release=$release boot_id=$bootId",
             )
             if (ksuPlan != null) {
                 archivedLog(
-                    "<k> KSU plan: package=${ksuPlan.packageName} kmi=${ksuPlan.kmi} " +
-                        "ko_sha256=${ksuPlan.koSha256}",
+                    "<k> KSU plan: package=${ksuPlan.packageName} kmi=${ksuPlan.kmi}",
                 )
             }
             runCatching { profileController.renderResolvedForDebug(release) }.getOrNull()
@@ -1378,7 +1376,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 buildString {
                     appendLine("source=profile.conf")
                     appendLine("release=$release")
-                    appendLine("engine=diting")
+                    appendLine("engine=cve99491")
                     appendLine("variant=${variant.route}")
                     appendLine("selected_route=${variant.route}")
                     appendLine("boot_id=$bootId")
@@ -1386,22 +1384,20 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                         appendLine("ksu_package=${ksuPlan.packageName}")
                         appendLine("ksu_kmi=${ksuPlan.kmi}")
                         appendLine("ksu_libksud_spec=${ksuPlan.libksudSpec}")
-                        appendLine("ksu_libksud_sha256=${ksuPlan.libksudSha256}")
                         appendLine("ksu_ko_spec=${ksuPlan.koSpec}")
-                        appendLine("ksu_ko_sha256=${ksuPlan.koSha256}")
                     }
                 }.toByteArray(StandardCharsets.UTF_8),
             )
-            val started = shizukuRunner.diting().start(variant, bootId, ksuPlan, archivedLog)
+            val started = shizukuRunner.cve99491().start(variant, bootId, ksuPlan, archivedLog)
             val done = started.result
             result = done
             archivedLog(
-                "<k> Diting result: code=${done.code} proof=${done.proofOk} " +
+                "<k> Garnet/Diting result: code=${done.code} proof=${done.proofOk} " +
                     "launched=${started.launched} run_dir=${done.runDir.orEmpty()} " +
                     "message=${done.message}",
             )
             writeSidecar(
-                "diting-result.txt",
+                "cve99491-result.txt",
                 buildString {
                     appendLine("variant=${variant.route}")
                     appendLine("code=${done.code}")
@@ -1413,24 +1409,24 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             )
             done.code
         }
-        val final = result ?: DitingRunResult(
+        val final = result ?: Cve99491RunResult(
             code = 1,
-            message = "Diting run ended without a result",
+            message = "Garnet/Diting run ended without a result",
         )
-        if (final.code == DitingRunContract.NOT_STARTED) {
-            runCatching { preferences.edit { remove(DitingRunContract.PrefDitingAttemptBoot) } }
+        if (final.code == Cve99491RunContract.NOT_STARTED) {
+            runCatching { preferences.edit { remove(Cve99491RunContract.PrefCve99491AttemptBoot) } }
         }
         final
     }
 
-    override suspend fun ditingCommand(command: String): DitingCommandResult =
-        shizukuRunner.diting().command(command)
+    override suspend fun cve99491Command(command: String): Cve99491CommandResult =
+        shizukuRunner.cve99491().command(command)
 
-    override suspend fun stopDiting(): DitingStopResult =
-        shizukuRunner.diting().stop()
+    override suspend fun stopCve99491(): Cve99491StopResult =
+        shizukuRunner.cve99491().stop()
 
-    override fun ditingRunAllowed(): Boolean = DitingRunContract.allowsRun(
-        preferences.getString(DitingRunContract.PrefDitingAttemptBoot, null),
+    override fun cve99491RunAllowed(): Boolean = Cve99491RunContract.allowsRun(
+        preferences.getString(Cve99491RunContract.PrefCve99491AttemptBoot, null),
         currentBootId(),
     )
 

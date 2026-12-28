@@ -7,12 +7,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import com.sesame.app.BuildConfig
-import com.sesame.app.data.DitingRunContract
-import com.sesame.app.domain.model.DitingCommandResult
-import com.sesame.app.domain.model.DitingKsuPlan
-import com.sesame.app.domain.model.DitingRunResult
-import com.sesame.app.domain.model.DitingStopResult
-import com.sesame.app.domain.model.DitingVariant
+import com.sesame.app.data.Cve99491RunContract
+import com.sesame.app.domain.model.Cve99491CommandResult
+import com.sesame.app.domain.model.Cve99491KsuPlan
+import com.sesame.app.domain.model.Cve99491RunResult
+import com.sesame.app.domain.model.Cve99491StopResult
+import com.sesame.app.domain.model.Cve99491Variant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -21,85 +21,85 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
- * The Diting/Garnet UserService boundary.
+ * The Garnet/Diting UserService boundary.
  *
  * The temporary-root variant keeps its UserService binding alive after
- * `startDiting` reports success, because the rootserver command channel is
+ * `startCve99491` reports success, because the rootserver command channel is
  * served by that same shell-uid process. The KSU handoff variant ends its
  * binding as soon as the service reports the final verdict. A dropped binder
  * after launch is never retried: one attempt per boot is the contract.
  */
-class DitingRunner(private val context: Context) {
+class Cve99491Runner(private val context: Context) {
     private var active: Session? = null
 
     fun hasActiveSession(): Boolean = active?.alive == true
 
-    /** Reads the shell-side Diting preflight facts through a short bind. */
+    /** Reads the shell-side Garnet/Diting preflight facts through a short bind. */
     suspend fun readFacts(): Array<String>? = withContext(Dispatchers.IO) {
         val current = active
         if (current != null && current.alive) {
-            return@withContext runCatching { current.service.readDitingFacts() }.getOrNull()
+            return@withContext runCatching { current.service.readCve99491Facts() }.getOrNull()
         }
         val bound = bindOnce() ?: return@withContext null
         try {
-            runCatching { bound.service.readDitingFacts() }.getOrNull()
+            runCatching { bound.service.readCve99491Facts() }.getOrNull()
         } finally {
             bound.release()
         }
     }
 
     /**
-     * Launches one Diting variant with the service-owned fixed argv. The
+     * Launches one Garnet/Diting variant with the service-owned fixed argv. The
      * returned [Started] carries the decoded result, whether the service
      * actually launched the binary, and the retained session for a successful
      * temporary-root run.
      */
     suspend fun start(
-        variant: DitingVariant,
+        variant: Cve99491Variant,
         bootId: String,
-        plan: DitingKsuPlan?,
+        plan: Cve99491KsuPlan?,
         onLog: (String) -> Unit,
     ): Started {
         if (hasActiveSession()) {
             return Started(
-                result = DitingRunResult(
+                result = Cve99491RunResult(
                     code = 1,
-                    message = "a Diting rootserver session is already active; stop it first",
+                    message = "a Garnet/Diting rootserver session is already active; stop it first",
                 ),
                 launched = false,
                 session = null,
             )
         }
-        val ksuPlan = if (variant == DitingVariant.KSU_HANDOFF) {
+        val ksuPlan = if (variant == Cve99491Variant.KSU_HANDOFF) {
             if (plan == null) {
                 return Started(
-                    result = DitingRunResult(
-                        code = DitingRunContract.NOT_STARTED,
+                    result = Cve99491RunResult(
+                        code = Cve99491RunContract.NOT_STARTED,
                         message = "missing KSU payload plan",
                     ),
                     launched = false,
                     session = null,
                 )
             }
-            arrayOf(plan.libksudSpec, plan.libksudSha256, plan.koSpec, plan.koSha256)
+            arrayOf(plan.libksudSpec, plan.koSpec)
         } else {
             emptyArray()
         }
         val internal = startInternal(variant, bootId, ksuPlan, onLog)
         val raw = internal.logs
-        val decoded = DitingRunner.decodeStartResult(
+        val decoded = Cve99491Runner.decodeStartResult(
             variant = variant,
             exitCode = internal.exitCode,
-            resultLine = raw.lastOrNull { DitingRunContract.isRunResultLine(it) },
+            resultLine = raw.lastOrNull { Cve99491RunContract.isRunResultLine(it) },
             rawLogs = raw,
         )
-        val launched = decoded.code != DitingRunContract.NOT_STARTED
+        val launched = decoded.code != Cve99491RunContract.NOT_STARTED
         val success = decoded.code == 0 && decoded.proofOk
         if (!success) {
             runCatching { internal.binding.release() }
             return Started(decoded, launched, null)
         }
-        if (variant == DitingVariant.ROOTSERVER) {
+        if (variant == Cve99491Variant.ROOTSERVER) {
             val session = Session(variant, internal.binding)
             active = session
             return Started(decoded, launched = true, session = session)
@@ -108,45 +108,45 @@ class DitingRunner(private val context: Context) {
         return Started(decoded, launched = true, session = null)
     }
 
-    suspend fun command(command: String): DitingCommandResult = withContext(Dispatchers.IO) {
+    suspend fun command(command: String): Cve99491CommandResult = withContext(Dispatchers.IO) {
         val session = active
         if (session == null || !session.alive) {
-            return@withContext DitingCommandResult(
+            return@withContext Cve99491CommandResult(
                 ok = false,
-                message = "no active Diting rootserver session",
+                message = "no active Garnet/Diting rootserver session",
             )
         }
         try {
-            DitingRunContract.decodeCommandResult(session.service.ditingCommand(command))
+            Cve99491RunContract.decodeCommandResult(session.service.cve99491Command(command))
         } catch (error: Throwable) {
-            DitingCommandResult(
+            Cve99491CommandResult(
                 ok = false,
-                message = error.message ?: "Diting command failed",
+                message = error.message ?: "Garnet/Diting command failed",
             )
         }
     }
 
     /** Stops the active rootserver; without one, asks the service to sweep
      * stale owned run directories. Always releases the binding it used. */
-    suspend fun stop(): DitingStopResult = withContext(Dispatchers.IO) {
+    suspend fun stop(): Cve99491StopResult = withContext(Dispatchers.IO) {
         val session = active
         active = null
         if (session != null) {
             val result = try {
-                DitingRunContract.decodeStopResult(session.service.stopDiting())
+                Cve99491RunContract.decodeStopResult(session.service.stopCve99491())
             } catch (error: Throwable) {
-                DitingStopResult(false, error.message ?: "Diting stop failed")
+                Cve99491StopResult(false, error.message ?: "Garnet/Diting stop failed")
             } finally {
                 session.close()
             }
             return@withContext result
         }
         val bound = bindOnce()
-            ?: return@withContext DitingStopResult(false, "Shizuku UserService did not connect")
+            ?: return@withContext Cve99491StopResult(false, "Shizuku UserService did not connect")
         try {
-            val text = runCatching { bound.service.stopDiting() }.getOrNull()
-                ?: return@withContext DitingStopResult(false, "Diting stop call failed")
-            DitingRunContract.decodeStopResult(text)
+            val text = runCatching { bound.service.stopCve99491() }.getOrNull()
+                ?: return@withContext Cve99491StopResult(false, "Garnet/Diting stop call failed")
+            Cve99491RunContract.decodeStopResult(text)
         } finally {
             bound.release()
         }
@@ -165,7 +165,7 @@ class DitingRunner(private val context: Context) {
     )
 
     private suspend fun startInternal(
-        variant: DitingVariant,
+        variant: Cve99491Variant,
         bootId: String,
         ksuPlan: Array<String>,
         onLog: (String) -> Unit,
@@ -177,7 +177,7 @@ class DitingRunner(private val context: Context) {
         val limiter = LogLimiter(onLog)
         val timeout = Runnable {
             if (settled.compareAndSet(false, true) && continuation.isActive) {
-                onLog("<s> error: Diting service callback timed out")
+                onLog("<s> error: Garnet/Diting service callback timed out")
                 runCatching { Shizuku.unbindUserService(args, connection, true) }
                 handler.removeCallbacksAndMessages(null)
                 continuation.resume(
@@ -216,7 +216,7 @@ class DitingRunner(private val context: Context) {
                     }
                 }
                 runCatching {
-                    service.startDiting(variant.route, bootId, ksuPlan, callback)
+                    service.startCve99491(variant.route, bootId, ksuPlan, callback)
                 }.onFailure { error ->
                     if (settled.compareAndSet(false, true)) {
                         limiter.record("<s> error: ${error.message}")
@@ -225,7 +225,7 @@ class DitingRunner(private val context: Context) {
                         if (continuation.isActive) {
                             continuation.resume(
                                 StartedInternal(
-                                    exitCode = DitingRunContract.NOT_STARTED,
+                                    exitCode = Cve99491RunContract.NOT_STARTED,
                                     logs = logs,
                                     binding = binding,
                                 ),
@@ -237,7 +237,7 @@ class DitingRunner(private val context: Context) {
 
             override fun onServiceDisconnected(name: ComponentName) {
                 if (settled.compareAndSet(false, true)) {
-                    limiter.record("<s> error: Shizuku UserService disconnected during Diting start")
+                    limiter.record("<s> error: Shizuku UserService disconnected during Garnet/Diting start")
                     val logs = limiter.snapshot()
                     handler.removeCallbacks(timeout)
                     runCatching { Shizuku.unbindUserService(args, this, true) }
@@ -273,7 +273,7 @@ class DitingRunner(private val context: Context) {
                     if (continuation.isActive) {
                         continuation.resume(
                             StartedInternal(
-                                exitCode = DitingRunContract.NOT_STARTED,
+                                exitCode = Cve99491RunContract.NOT_STARTED,
                                 logs = limiter.snapshot(),
                                 binding = Binding(
                                     IGhostlockUserService.Stub.asInterface(null),
@@ -372,13 +372,13 @@ class DitingRunner(private val context: Context) {
         fun forward(line: String) {
             /* The structured result marker is decoded from the raw record; it
              * must never be shown in the user-facing log sheet. */
-            if (DitingRunContract.isRunResultLine(line)) return
-            val trimmed = DitingRunner.truncateLogLine(line)
+            if (Cve99491RunContract.isRunResultLine(line)) return
+            val trimmed = Cve99491Runner.truncateLogLine(line)
             val size = trimmed.toByteArray(Charsets.UTF_8).size
             if (forwardedBytes + size > MAX_FORWARD_BYTES) {
                 if (!overflowNoted) {
                     overflowNoted = true
-                    onLog("<s> Diting log truncated at ${MAX_FORWARD_BYTES} bytes")
+                    onLog("<s> Garnet/Diting log truncated at ${MAX_FORWARD_BYTES} bytes")
                 }
                 return
             }
@@ -388,13 +388,13 @@ class DitingRunner(private val context: Context) {
     }
 
     class Started internal constructor(
-        val result: DitingRunResult,
+        val result: Cve99491RunResult,
         val launched: Boolean,
         val session: Session?,
     )
 
     class Session internal constructor(
-        val variant: DitingVariant,
+        val variant: Cve99491Variant,
         private val binding: Binding,
     ) {
         internal val service: IGhostlockUserService get() = binding.service
@@ -428,21 +428,21 @@ class DitingRunner(private val context: Context) {
          * `uid=0` proof line (`id` or `su -c id` output).
          */
         internal fun decodeStartResult(
-            variant: DitingVariant,
+            variant: Cve99491Variant,
             exitCode: Int,
             resultLine: String?,
             rawLogs: List<String>,
-        ): DitingRunResult {
-            val decoded = resultLine?.let { DitingRunContract.decodeRunResult(it) }
-                ?: DitingRunResult(
+        ): Cve99491RunResult {
+            val decoded = resultLine?.let { Cve99491RunContract.decodeRunResult(it) }
+                ?: Cve99491RunResult(
                     code = exitCode,
-                    message = if (exitCode == 0) "Diting started but reported no result line"
-                    else "Diting failed (exit code=$exitCode)",
+                    message = if (exitCode == 0) "Garnet/Diting started but reported no result line"
+                    else "Garnet/Diting failed (exit code=$exitCode)",
                 )
             if (decoded.code != 0) return decoded
             val uidZero = rawLogs.any {
-                !DitingRunContract.isRunResultLine(it) &&
-                    DitingRunContract.parseUidZero(it)
+                !Cve99491RunContract.isRunResultLine(it) &&
+                    Cve99491RunContract.parseUidZero(it)
             }
             if (!decoded.proofOk || !uidZero) {
                 return decoded.copy(

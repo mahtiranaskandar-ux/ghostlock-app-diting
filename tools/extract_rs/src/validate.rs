@@ -28,11 +28,11 @@ impl std::fmt::Display for ValidationError {
 }
 
 const TOP_KEYS: &[&str] = &["schema_version", "release", "devices", "kernel", "ghostlock", "timer"];
-/// Optional top-level engine declaration. Absent or `null` means Diting is
+/// Optional top-level engine declaration. Absent or `null` means the engine is
 /// disabled; an object must carry exactly the two boolean variant flags. It
 /// never enters `pipeline_order` or `requires_w1`.
-const OPTIONAL_TOP_KEYS: &[&str] = &["diting"];
-const DITING_KEYS: &[&str] = &["rootserver", "ksu_handoff"];
+const OPTIONAL_TOP_KEYS: &[&str] = &["cve99491"];
+const CVE99491_KEYS: &[&str] = &["rootserver", "ksu_handoff"];
 const SYSCALLS: &[&str] = &["select_stack", "sigreturn", "multicast_waiter", "tcp_zerocopy"];
 const CARRIERS: &[&str] = &["native", "compat"];
 const SYMBOL_KEYS: &[&str] = &[
@@ -225,7 +225,7 @@ fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
             }
         }
     }
-    validate_diting(document, errors);
+    validate_cve99491(document, errors);
     if !matches!(member(document, "schema_version"), Some(Node::Int(4))) {
         let value = match member(document, "schema_version") {
             Some(Node::Int(value)) => value.to_string(),
@@ -242,30 +242,30 @@ fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
     }
 }
 
-fn validate_diting(document: &Node, errors: &mut Vec<ValidationError>) {
-    let Some(node) = member(document, "diting") else {
+fn validate_cve99491(document: &Node, errors: &mut Vec<ValidationError>) {
+    let Some(node) = member(document, "cve99491") else {
         return;
     };
     if matches!(node, Node::Null) {
         return;
     }
     let Some(entries) = members(node) else {
-        errors.push(ValidationError::new("diting", "not an object"));
+        errors.push(ValidationError::new("cve99491", "not an object"));
         return;
     };
     for (key, _) in entries {
-        if !DITING_KEYS.contains(&key.as_str()) {
-            errors.push(ValidationError::new(format!("diting.{key}"), "unknown key"));
+        if !CVE99491_KEYS.contains(&key.as_str()) {
+            errors.push(ValidationError::new(format!("cve99491.{key}"), "unknown key"));
         }
     }
-    for key in DITING_KEYS {
+    for key in CVE99491_KEYS {
         match member(node, key) {
             Some(Node::Bool(_)) => {}
             Some(_) => errors.push(ValidationError::new(
-                format!("diting.{key}"),
+                format!("cve99491.{key}"),
                 "not a boolean",
             )),
-            None => errors.push(ValidationError::new(format!("diting.{key}"), "missing")),
+            None => errors.push(ValidationError::new(format!("cve99491.{key}"), "missing")),
         }
     }
 }
@@ -2451,14 +2451,14 @@ mod tests {
         assert!(!timer_fake_supported(&no_pipe));
     }
     #[test]
-    fn optional_diting_block_is_validated_without_entering_the_ladder() {
+    fn optional_cve99491_block_is_validated_without_entering_the_ladder() {
         let mut document = parse_fixture("diting__5.10.236.document.json");
         crate::document::set_stride(&mut document, 960);
         let baseline = verify_document(&document, true, Some("qcom"), &["diting".to_string()]);
         assert!(baseline.errors.is_empty(), "{:?}", baseline.errors);
         let Node::Obj(entries) = &mut document else { unreachable!() };
         entries.push((
-            "diting".to_string(),
+            "cve99491".to_string(),
             Node::Obj(vec![
                 ("rootserver".to_string(), Node::Bool(true)),
                 ("ksu_handoff".to_string(), Node::Bool(true)),
@@ -2467,13 +2467,13 @@ mod tests {
         let report = verify_document(&document, true, Some("qcom"), &["diting".to_string()]);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.pipeline_order, baseline.pipeline_order);
-        assert!(!report.pipeline_order.iter().any(|step| step == "diting"));
+        assert!(!report.pipeline_order.iter().any(|step| step == "cve99491"));
         assert_eq!(report.requires_w1, baseline.requires_w1);
 
         // null is the documented disabled spelling and leaves the old shape.
         let mut disabled = document.clone();
         if let Node::Obj(entries) = &mut disabled {
-            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "diting") {
+            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "cve99491") {
                 *value = Node::Null;
             }
         }
@@ -2482,50 +2482,50 @@ mod tests {
         // Missing key, unknown key, and non-boolean values are refused.
         let mut missing = document.clone();
         if let Node::Obj(entries) = &mut missing {
-            if let Some((_, Node::Obj(diting))) =
-                entries.iter_mut().find(|(key, _)| key == "diting")
+            if let Some((_, Node::Obj(block))) =
+                entries.iter_mut().find(|(key, _)| key == "cve99491")
             {
-                diting.retain(|(key, _)| key != "ksu_handoff");
+                block.retain(|(key, _)| key != "ksu_handoff");
             }
         }
         assert!(errors_for(&missing, true, "qcom", Some("diting"))
             .iter()
-            .any(|error| error.path == "diting.ksu_handoff"));
+            .any(|error| error.path == "cve99491.ksu_handoff"));
 
         let mut unknown = document.clone();
         if let Node::Obj(entries) = &mut unknown {
-            if let Some((_, Node::Obj(diting))) =
-                entries.iter_mut().find(|(key, _)| key == "diting")
+            if let Some((_, Node::Obj(block))) =
+                entries.iter_mut().find(|(key, _)| key == "cve99491")
             {
-                diting.push(("garnet".to_string(), Node::Bool(true)));
+                block.push(("garnet".to_string(), Node::Bool(true)));
             }
         }
         assert!(errors_for(&unknown, true, "qcom", Some("diting"))
             .iter()
-            .any(|error| error.path == "diting.garnet"));
+            .any(|error| error.path == "cve99491.garnet"));
 
         let mut bad_bool = document.clone();
         if let Node::Obj(entries) = &mut bad_bool {
-            if let Some((_, Node::Obj(diting))) =
-                entries.iter_mut().find(|(key, _)| key == "diting")
+            if let Some((_, Node::Obj(block))) =
+                entries.iter_mut().find(|(key, _)| key == "cve99491")
             {
-                if let Some((_, value)) = diting.iter_mut().find(|(key, _)| key == "rootserver") {
+                if let Some((_, value)) = block.iter_mut().find(|(key, _)| key == "rootserver") {
                     *value = Node::Str("true".into());
                 }
             }
         }
         assert!(errors_for(&bad_bool, true, "qcom", Some("diting"))
             .iter()
-            .any(|error| error.path == "diting.rootserver"));
+            .any(|error| error.path == "cve99491.rootserver"));
 
         let mut not_object = document.clone();
         if let Node::Obj(entries) = &mut not_object {
-            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "diting") {
+            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "cve99491") {
                 *value = Node::Bool(true);
             }
         }
         assert!(errors_for(&not_object, true, "qcom", Some("diting"))
             .iter()
-            .any(|error| error.path == "diting" && error.message == "not an object"));
+            .any(|error| error.path == "cve99491" && error.message == "not an object"));
     }
 }

@@ -273,29 +273,28 @@ timer {
 值写 `null`。引擎从同一份文档读取共享事实（`kernel.symbols`、`kernel.struct.cred`、
 `kernel.image_base`）；缺少符号或引用时引擎不可用，而不是半可运行。
 
-## 5.1 `diting`（CVE-2026-99491，可选）
+## 5.1 `cve99491`（CVE-2026-99491，可选）
 
 ```hocon
-diting {
-  rootserver = true    # 临时 rootserver route（`diting`）
-  ksu_handoff = true   # KernelSU 交接 route（`diting_ksu`）
+cve99491 {
+  rootserver = true    # 临时 rootserver route（`cve99491`）
+  ksu_handoff = true   # KernelSU 交接 route（`cve99491_ksu`）
 }
 ```
 
-`diting` 是可选的顶层引擎声明，不属于由 `ghostlock`/`dirtyfrag`/`module`/`timer`
+`cve99491` 是可选的顶层引擎声明，不属于由 `ghostlock`/`dirtyfrag`/`module`/`timer`
 推导的执行梯：它不进入 `pipeline_order` 或 `requires_w1`，也不传给 native 后端。
 缺省或 `null` 表示关闭。作为对象出现时必须**恰好**包含 `rootserver` 与
 `ksu_handoff` 两个布尔键；缺键、未知键或非布尔值都是导入错误。每个 `true`
-标志只在 app 确定的边界 release 上暴露对应的显式 route 候选（`diting` 或
-`diting_ksu`）：目标是精确 release
+标志只在 app 确定的边界 release 上暴露对应的显式 route 候选（`cve99491` 或
+`cve99491_ksu`）：目标是精确 release
 `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348`。其他 release 即使外部
-profile 带入该块也不会提供 Diting。选择只逐字比较 release，绝不按设备名或
-`devices` map；内置 profile 不添加 `diting`/`garnet` 设备条目（`devices = null`）。
+profile 带入该块也不会提供 Garnet/Diting。选择只逐字比较 release，绝不按设备名或
+`devices` map；内置 profile 不添加 `garnet`/`diting` 设备条目（`devices = null`）。
 
-该块只是能力声明：Diting 的利用常量与固定参数留在其二进制内。manager 发现、
+该块只是能力声明：Garnet/Diting 的利用常量与固定参数留在其二进制内。manager 发现、
 从已安装 KernelSU manager APK 提取（`libksud.so` 与匹配的 `<kmi>_kernelsu.ko`）
-以及临时运行目录生命周期都在 app 侧，不是 profile 键。release 符号表以固定
-哈希资产随包携带，绝不打包 manager 载荷。
+以及临时运行目录生命周期都在 app 侧，不是 profile 键。release 符号表作为 release 资产随包携带，构建时仅检查存在且非空，绝不打包 manager 载荷。
 
 ## 6. 校验与反馈
 

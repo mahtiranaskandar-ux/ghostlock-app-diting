@@ -513,7 +513,7 @@ private fun GhostlockDialog(
                 }
 
 
-                is AppDialog.DitingCommand -> {
+                is AppDialog.Cve99491Command -> {
                     TextField(
                         value = dialog.value,
                         onValueChange = actions::onDialogInputChange,

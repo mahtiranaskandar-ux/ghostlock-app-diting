@@ -6,18 +6,18 @@ import java.security.SecureRandom
 import java.util.Base64
 
 /**
- * The lifecycle contract for one Diting run directory and one attempt per boot.
+ * The lifecycle contract for one Garnet/Diting run directory and one attempt per boot.
  *
  * Independent from the timer's [TimerBootContract] preference: a timer attempt
- * must not refuse Diting and a Diting attempt must not refuse the timer. The
+ * must not refuse Garnet/Diting and a Garnet/Diting attempt must not refuse the timer. The
  * run directory is shell-owned, has a random nonce, is created 0711, and only
  * a directory carrying our marker is ever cleaned by the service.
  */
-object DitingRunContract {
+object Cve99491RunContract {
     /** Dedicated preference key; never shared with timer's `timer_attempt_boot_id`. */
-    const val PrefDitingAttemptBoot = "diting_attempt_boot_id"
+    const val PrefCve99491AttemptBoot = "cve99491_attempt_boot_id"
 
-    const val MARKER_HEADER = "ghostlock-diting-run-v1"
+    const val MARKER_HEADER = "ghostlock-cve99491-run-v1"
     const val MAX_STALE_DIRS = 8
     const val COMMAND_TIMEOUT_MS = 10_000L
     const val CLOCK_POLL_MS = 50L
@@ -27,12 +27,12 @@ object DitingRunContract {
     const val STOP_WAIT_MS = 5_000L
     const val BOOT_ID_MAX_BYTES = 128
 
-    /** Returned when the service refused before launching the Diting binary;
+    /** Returned when the service refused before launching the Garnet/Diting binary;
      * the boot preference is cleared only for this outcome (a launched run is
      * armed even if it fails). */
     const val NOT_STARTED = -2
 
-    /** Returned when the same-boot guard refuses a second Diting attempt; the
+    /** Returned when the same-boot guard refuses a second Garnet/Diting attempt; the
      * armed preference is kept, because the previous attempt may have run. */
     const val REFUSED = 4
 
@@ -41,15 +41,15 @@ object DitingRunContract {
     fun allowsRun(lastAttemptBootId: String?, currentBootId: String): Boolean =
         lastAttemptBootId.isNullOrBlank() || lastAttemptBootId != currentBootId
 
-    /** Stale cleanup may only remove a directory under the exact Diting prefix. */
+    /** Stale cleanup may only remove a directory under the exact Garnet/Diting prefix. */
     fun isOwnedRunDirName(name: String): Boolean =
-        name.startsWith("ghostlock-diting-") && Diting99491.isValidRunDirName(name)
+        name.startsWith("ghostlock-cve99491-") && Cve99491.isValidRunDirName(name)
 
-    fun markerText(variant: com.sesame.app.domain.model.DitingVariant, bootId: String, nonce: String): String =
+    fun markerText(variant: com.sesame.app.domain.model.Cve99491Variant, bootId: String, nonce: String): String =
         buildString {
             appendLine(MARKER_HEADER)
             appendLine("variant=${variant.route}")
-            appendLine("boot_id=${bootId.take(Diting99491.MAX_PROOF_BYTES)}")
+            appendLine("boot_id=${bootId.take(Cve99491.MAX_PROOF_BYTES)}")
             appendLine("nonce=$nonce")
         }
 
@@ -63,66 +63,66 @@ object DitingRunContract {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
 
-    fun runDirName(nonce: String): String = "ghostlock-diting-$nonce"
+    fun runDirName(nonce: String): String = "ghostlock-cve99491-$nonce"
 
     fun runDir(nonce: String, base: File = File("/data/local/tmp")): File =
         File(base, runDirName(nonce))
 
     /** Expected modes by file name; checks use exact bit masks on the low 0777 bits. */
     fun expectedMode(name: String): Int = when (name) {
-        Diting99491.RUN_MARKER,
-        Diting99491.FILE_SRV_LOG,
-        Diting99491.FILE_CHILD_OUT,
-        Diting99491.FILE_EXEC_OUT,
-        Diting99491.FILE_SH_OUT,
-        Diting99491.FILE_KSU_OUT,
-        Diting99491.FILE_PARENT_LOG -> Diting99491.MODE_LOG
+        Cve99491.RUN_MARKER,
+        Cve99491.FILE_SRV_LOG,
+        Cve99491.FILE_CHILD_OUT,
+        Cve99491.FILE_EXEC_OUT,
+        Cve99491.FILE_SH_OUT,
+        Cve99491.FILE_KSU_OUT,
+        Cve99491.FILE_PARENT_LOG -> Cve99491.MODE_LOG
 
-        Diting99491.FILE_CMD,
-        Diting99491.FILE_CMD_OUT,
-        Diting99491.FILE_CMD_STATUS,
-        Diting99491.FILE_KSU_CFG,
-        Diting99491.FILE_GO_FLAG -> Diting99491.MODE_CHANNEL
+        Cve99491.FILE_CMD,
+        Cve99491.FILE_CMD_OUT,
+        Cve99491.FILE_CMD_STATUS,
+        Cve99491.FILE_KSU_CFG,
+        Cve99491.FILE_GO_FLAG -> Cve99491.MODE_CHANNEL
 
-        Diting99491.FILE_SYMS,
-        Diting99491.FILE_LIBKSUD,
-        Diting99491.FILE_KO,
-        Diting99491.FILE_PATCHED_KO -> Diting99491.MODE_INPUT
+        Cve99491.FILE_SYMS,
+        Cve99491.FILE_LIBKSUD,
+        Cve99491.FILE_KO,
+        Cve99491.FILE_PATCHED_KO -> Cve99491.MODE_INPUT
 
-        Diting99491.BIN_ROOTSERVER,
-        Diting99491.BIN_KSU -> Diting99491.MODE_BINARY
+        Cve99491.BIN_ROOTSERVER,
+        Cve99491.BIN_KSU -> Cve99491.MODE_BINARY
 
-        else -> Diting99491.MODE_LOG
+        else -> Cve99491.MODE_LOG
     }
 
     /** The pre-created files the parent/child protocol requires before launch. */
     fun precreateFiles(): List<String> =
-        Diting99491.channelFiles +
-            Diting99491.proofFiles +
+        Cve99491.channelFiles +
+            Cve99491.proofFiles +
             listOf(
-                Diting99491.FILE_SRV_LOG,
-                Diting99491.FILE_KSU_CFG,
-                Diting99491.FILE_GO_FLAG,
-                Diting99491.FILE_PARENT_LOG,
-                Diting99491.RUN_MARKER,
+                Cve99491.FILE_SRV_LOG,
+                Cve99491.FILE_KSU_CFG,
+                Cve99491.FILE_GO_FLAG,
+                Cve99491.FILE_PARENT_LOG,
+                Cve99491.RUN_MARKER,
             )
 
     fun commandLine(command: String): String? {
         val cleaned = command.trimEnd('\r', '\n')
-        if (!Diting99491.isValidCommand(cleaned)) return null
+        if (!Cve99491.isValidCommand(cleaned)) return null
         return cleaned + "\n"
     }
 
     /** Parse `rc=<decimal waitpid status>` or `rc=-1 errno=<n>` from cmd.status. */
-    fun parseStatus(text: String): DitingStatusLine? {
+    fun parseStatus(text: String): Cve99491StatusLine? {
         val line = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return null
         val ok = Regex("^rc=(-?\\d+)(?: errno=(\\d+))?$").matchEntire(line) ?: return null
         val rc = ok.groupValues[1].toIntOrNull() ?: return null
         val errno = ok.groupValues.getOrNull(2)?.toIntOrNull()
-        return DitingStatusLine(rc, errno)
+        return Cve99491StatusLine(rc, errno)
     }
 
-    fun truncateOutput(text: String, maxBytes: Int = Diting99491.MAX_OUTPUT_BYTES): String {
+    fun truncateOutput(text: String, maxBytes: Int = Cve99491.MAX_OUTPUT_BYTES): String {
         val bytes = text.toByteArray(StandardCharsets.UTF_8)
         if (bytes.size <= maxBytes) return text
         return String(bytes, 0, maxBytes, StandardCharsets.UTF_8) + "\n[output truncated]"
@@ -133,7 +133,7 @@ object DitingRunContract {
     fun exitCode(status: Int): Int = (status ushr 8) and 0xff
     fun signaled(status: Int): Boolean = (status and 0x7f) != 0
 
-    fun encodeCommandResult(result: com.sesame.app.domain.model.DitingCommandResult): String {
+    fun encodeCommandResult(result: com.sesame.app.domain.model.Cve99491CommandResult): String {
         val out = Base64.getEncoder().encodeToString(result.output.toByteArray(StandardCharsets.UTF_8))
         return buildString {
             appendLine("ok=${if (result.ok) "1" else "0"}")
@@ -144,7 +144,7 @@ object DitingRunContract {
         }
     }
 
-    fun decodeCommandResult(text: String): com.sesame.app.domain.model.DitingCommandResult {
+    fun decodeCommandResult(text: String): com.sesame.app.domain.model.Cve99491CommandResult {
         val map = HashMap<String, String>()
         for (line in text.lineSequence()) {
             val at = line.indexOf('=')
@@ -155,7 +155,7 @@ object DitingRunContract {
                 String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8)
             }.getOrDefault("")
         }.orEmpty()
-        return com.sesame.app.domain.model.DitingCommandResult(
+        return com.sesame.app.domain.model.Cve99491CommandResult(
             ok = map["ok"] == "1",
             exitCode = map["exit"]?.toIntOrNull(),
             status = map["status"].orEmpty(),
@@ -164,23 +164,23 @@ object DitingRunContract {
         )
     }
 
-    fun encodeStopResult(result: com.sesame.app.domain.model.DitingStopResult): String =
+    fun encodeStopResult(result: com.sesame.app.domain.model.Cve99491StopResult): String =
         "ok=${if (result.ok) "1" else "0"}\n" +
             "message=${result.message.replace('\n', ' ').replace('\r', ' ').take(480)}"
 
-    fun decodeStopResult(text: String): com.sesame.app.domain.model.DitingStopResult {
+    fun decodeStopResult(text: String): com.sesame.app.domain.model.Cve99491StopResult {
         val ok = text.lineSequence().any { it == "ok=1" }
         val message = text.lineSequence()
             .firstOrNull { it.startsWith("message=") }
             ?.removePrefix("message=")
             .orEmpty()
-        return com.sesame.app.domain.model.DitingStopResult(ok, message)
+        return com.sesame.app.domain.model.Cve99491StopResult(ok, message)
     }
 
     /** Structured final outcome line carried through the callback log. */
-    const val RUN_RESULT_MARKER = "\u001eDITING_RESULT"
+    const val RUN_RESULT_MARKER = "\u001eCVE99491_RESULT"
 
-    fun encodeRunResult(result: com.sesame.app.domain.model.DitingRunResult): String =
+    fun encodeRunResult(result: com.sesame.app.domain.model.Cve99491RunResult): String =
         RUN_RESULT_MARKER +
             " code=${result.code}" +
             " proof=${if (result.proofOk) 1 else 0}" +
@@ -190,13 +190,13 @@ object DitingRunContract {
 
     fun isRunResultLine(line: String): Boolean = line.startsWith(RUN_RESULT_MARKER)
 
-    fun decodeRunResult(text: String): com.sesame.app.domain.model.DitingRunResult? {
+    fun decodeRunResult(text: String): com.sesame.app.domain.model.Cve99491RunResult? {
         if (!isRunResultLine(text)) return null
         val rest = text.removePrefix(RUN_RESULT_MARKER).trimStart()
         val matched = Regex(
             "^code=(-?\\d+) proof=([01]) boot_mismatch=([01]) run_dir=(\\S*) message=(.*)$",
         ).matchEntire(rest) ?: return null
-        return com.sesame.app.domain.model.DitingRunResult(
+        return com.sesame.app.domain.model.Cve99491RunResult(
             code = matched.groupValues[1].toIntOrNull() ?: return null,
             runDir = matched.groupValues[3].takeIf { it.isNotEmpty() },
             proofOk = matched.groupValues[2] == "1",
@@ -248,8 +248,8 @@ object DitingRunContract {
     }
 }
 
-data class DitingStatusLine(val rc: Int, val errno: Int? = null) {
+data class Cve99491StatusLine(val rc: Int, val errno: Int? = null) {
     val completed: Boolean get() = rc >= 0
-    val ok: Boolean get() = rc >= 0 && DitingRunContract.exitedZero(rc)
-    val exitCode: Int get() = if (rc >= 0) DitingRunContract.exitCode(rc) else -1
+    val ok: Boolean get() = rc >= 0 && Cve99491RunContract.exitedZero(rc)
+    val exitCode: Int get() = if (rc >= 0) Cve99491RunContract.exitCode(rc) else -1
 }

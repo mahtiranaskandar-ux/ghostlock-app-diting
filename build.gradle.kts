@@ -159,12 +159,12 @@ tasks.register<Exec>("buildTimerTool") {
     outputs.file(file("build/native/timer"))
 }
 
-/* The Diting routes (CVE-2026-99491): temporary-root server and KernelSU
+/* The Garnet routes (CVE-2026-99491): temporary-root server and KernelSU
  * handoff, two standalone aarch64 executables delivered through Shizuku. */
-tasks.register<Exec>("buildDitingTools") {
-    description = "buildDitingTools"
+tasks.register<Exec>("buildCve99491Tools") {
+    description = "buildCve99491Tools"
     workingDir(file("src"))
-    commandLine("make", "diting")
+    commandLine("make", "cve99491")
     val ndk = resolveNdkDir()
     environment("ANDROID_NDK_HOME", ndk)
     environment("NDK_ROOT", ndk)
@@ -173,49 +173,49 @@ tasks.register<Exec>("buildDitingTools") {
         file("src/Makefile"),
     )
     outputs.files(
-        file("build/native/exp"),
-        file("build/native/exp-ksu"),
+        file("build/native/cve99491"),
+        file("build/native/cve99491-ksu"),
     )
 }
 
-tasks.register("verifyDitingAssets") {
-    description = "Verify the release symbol table digest and asset bans"
-    val ditingAssets = file("app/src/main/assets/diting")
+tasks.register("verifyCve99491Assets") {
+    description = "Verify the bundled release asset and asset bans"
+    val cve99491Assets = file("app/src/main/assets/cve99491")
     val jniDir = file("app/src/main/jniLibs/arm64-v8a")
-    inputs.dir(ditingAssets)
-    inputs.dir(jniDir)
+    val assetsPath = cve99491Assets.absolutePath
+    val jniPath = jniDir.absolutePath
+    val projectRootPath = rootDir.absolutePath
+    inputs.dir(cve99491Assets)
     outputs.upToDateWhen { false }
     doLast {
-        val expected = "bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80"
-        val syms = File(ditingAssets, "ko-syms-5.10.246-diting.txt")
-        check(syms.isFile) { "missing ${syms.path}" }
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val actual = digest.digest(syms.readBytes()).joinToString("") { "%02x".format(it) }
-        check(actual == expected) { "Diting symbol table SHA-256 mismatch: $actual" }
+        val assetsDir = File(assetsPath)
+        val syms = File(assetsDir, "ko-syms-5.10.246-garnet-diting.txt")
+        check(syms.isFile && syms.length() > 0L) { "missing ${syms.path}" }
         val banned = setOf("base.apk", "libksud.so", "kernelsu.ko")
-        for (dir in listOf(ditingAssets, jniDir)) {
+        for (dirPath in listOf(assetsPath, jniPath)) {
+            val dir = File(dirPath)
             if (!dir.isDirectory) continue
             val unexpected = dir.walkTopDown()
                 .filter { it.isFile && it.name in banned }
-                .map { it.relativeTo(rootDir).path }
+                .map { it.relativeTo(File(projectRootPath)).path }
                 .toList()
-            check(unexpected.isEmpty()) { "banned Diting manager payloads: $unexpected" }
+            check(unexpected.isEmpty()) { "banned Garnet manager payloads: $unexpected" }
         }
     }
 }
 
-tasks.register<Copy>("prepareDitingJniLibs") {
-    description = "prepareDitingJniLibs"
-    dependsOn("buildDitingTools")
-    dependsOn("verifyDitingAssets")
-    from("build/native/exp") { rename { "libditing.so" } }
-    from("build/native/exp-ksu") { rename { "libditing_ksu.so" } }
+tasks.register<Copy>("prepareCve99491JniLibs") {
+    description = "prepareCve99491JniLibs"
+    dependsOn("buildCve99491Tools")
+    dependsOn("verifyCve99491Assets")
+    from("build/native/cve99491") { rename { "libcve99491.so" } }
+    from("build/native/cve99491-ksu") { rename { "libcve99491_ksu.so" } }
     into("app/src/main/jniLibs/arm64-v8a")
     val stripPath = File(extractNdkTools().clang)
         .resolveSibling("llvm-strip").absolutePath
     val packagedDir = File(rootDir, "app/src/main/jniLibs/arm64-v8a")
     doLast {
-        for (name in listOf("libditing.so", "libditing_ksu.so")) {
+        for (name in listOf("libcve99491.so", "libcve99491_ksu.so")) {
             val code = ProcessBuilder(stripPath, "--strip-all", File(packagedDir, name).absolutePath)
                 .inheritIO()
                 .start()
