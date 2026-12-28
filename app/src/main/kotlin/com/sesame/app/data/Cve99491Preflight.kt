@@ -72,7 +72,11 @@ data class Cve99491ShellFacts(
             )
         }
 
-        private fun String.sanitizeLine(): String = replace('\n', ' ').replace('\r', ' ').take(240)
+        private fun String.sanitizeLine(): String =
+            replace("\u0000", "")
+                .replace('\n', ' ')
+                .replace('\r', ' ')
+                .take(240)
     }
 }
 

@@ -1043,7 +1043,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
 
     override fun readCve99491Facts(): Array<String> {
         val context = runCatching {
-            readSmall("/proc/self/attr/current", 256).trim()
+            /* SELinux exposes the domain as a NUL-terminated proc string;
+             * trim() leaves a trailing \u0000 that would look invisible in
+             * the preflight error text. */
+            readSmall("/proc/self/attr/current", 256)
+                .substringBefore('\u0000')
+                .trim()
         }.getOrDefault("")
         val enforcing = runCatching {
             when (readSmall("/sys/fs/selinux/enforce", 16).trim()) {
