@@ -169,7 +169,7 @@ tasks.register<Exec>("buildDitingTools") {
     environment("ANDROID_NDK_HOME", ndk)
     environment("NDK_ROOT", ndk)
     inputs.files(
-        fileTree("src/diting") { include("**/*.c", "**/*.h") },
+        fileTree("src/cve99491") { include("**/*.c", "**/*.h") },
         file("src/Makefile"),
     )
     outputs.files(

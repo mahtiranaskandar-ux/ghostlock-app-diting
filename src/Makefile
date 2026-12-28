@@ -149,11 +149,11 @@ TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 # --- Diting CVE-2026-99491 temporary-root / KSU handoff tools -------------
 # Two standalone aarch64 PIE executables delivered through Shizuku like the
 # timer tool. API 24 matches the Diting tool's fixed NDK boundary; both are
-# compiled from the vendored generated source set in src/diting/.
+# compiled from the vendored generated source set in src/cve99491/.
 DITING_API ?= 24
 DITING_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(DITING_API)-clang
-DITING_SRC := diting/exp.c diting/ko_patch.c diting/ksu_boot.c
-DITING_HDR := diting/ksu_boot.h
+DITING_SRC := cve99491/exp.c cve99491/ko_patch.c cve99491/ksu_boot.c
+DITING_HDR := cve99491/ksu_boot.h
 DITING_FLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -fPIE -fstack-protector-strong
 DITING_LDFLAGS := -pie
 DITING_BIN := $(NATIVE_BUILD_DIR)/exp

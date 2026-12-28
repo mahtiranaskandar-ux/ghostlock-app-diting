@@ -3,7 +3,7 @@
 - Upstream source repository: `diting-temp-root`
 - Upstream commit: `48dbe9500cba0123253e292c813f048a820ebf0c`
 - Imported from `tool/src/{exp.c,ksu_boot.c,ksu_boot.h,ko_patch.c}` and
-  `app/assets/ko-syms-5.10.246-diting.txt` into `src/diting/` and
+  `app/assets/ko-syms-5.10.246-diting.txt` into `src/cve99491/` and
   `app/src/main/assets/diting/`.
 - Release / kernel: `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348`
   (diting / garnet).
@@ -27,10 +27,10 @@ changes are the app-owned runtime boundary:
 
 | File | SHA-256 |
 |---|---|
-| `src/diting/exp.c` | `d5aec1e8a405db25e41d34625bb6299453092b41301ff80744e7ff1a556bc7a5` |
-| `src/diting/ksu_boot.c` | `7bae1f71b8317cc2b0ddd34601d64c3b14686c45acb981050a4c4808c1d17309` |
-| `src/diting/ksu_boot.h` | `830aab749c702410801d48407ee07e5353b1f666074b070df873c10c10f7b196` |
-| `src/diting/ko_patch.c` | `f327633d9fd1c20cc39c0cabd594948c925aac27aed93bf14ac5bec1595301e9` |
+| `src/cve99491/exp.c` | `d5aec1e8a405db25e41d34625bb6299453092b41301ff80744e7ff1a556bc7a5` |
+| `src/cve99491/ksu_boot.c` | `7bae1f71b8317cc2b0ddd34601d64c3b14686c45acb981050a4c4808c1d17309` |
+| `src/cve99491/ksu_boot.h` | `830aab749c702410801d48407ee07e5353b1f666074b070df873c10c10f7b196` |
+| `src/cve99491/ko_patch.c` | `f327633d9fd1c20cc39c0cabd594948c925aac27aed93bf14ac5bec1595301e9` |
 | `app/src/main/assets/diting/ko-syms-5.10.246-diting.txt` | `bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80` |
 
 ## Upstream generated-source SHA-256 (commit `48dbe950`)
