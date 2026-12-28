@@ -43,6 +43,6 @@ changes are the app-owned runtime boundary:
 | `tool/src/ko_patch.c` | `f327633d9fd1c20cc39c0cabd594948c925aac27aed93bf14ac5bec1595301e9` |
 | `app/assets/ko-syms-5.10.246-diting.txt` | `bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80` |
 
-Run `tools/diting/verify-source.sh [path-to-diting-temp-root]` to verify the
+Run `tools/cve99491/verify-source.sh [path-to-diting-temp-root]` to verify the
 digests, asset bans, runtime-boundary markers and (when given) the upstream
 checkout commit/original digests.
