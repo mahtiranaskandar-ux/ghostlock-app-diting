@@ -60,6 +60,14 @@ sealed interface AppDialog {
         val confirmLabelRes: Int,
     ) : AppDialog
 
+    /** Direct-argv root command input for an active Diting rootserver. */
+    data class DitingCommand(
+        override val titleRes: Int = R.string.diting_command_title,
+        val labelRes: Int = R.string.diting_command_label,
+        val value: String = "",
+        val confirmLabelRes: Int = R.string.diting_command_run,
+    ) : AppDialog
+
     data class NotificationPermission(
         override val titleRes: Int,
         val messageRes: Int,

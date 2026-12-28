@@ -179,7 +179,7 @@ internal fun GhostlockApp(
                     },
                 ) {
                     entry<Screen.Main>(swipeDismiss = NavSwipeDirection.None) {
-                        MainScreen(session = session, actions = homeActions)
+                        MainScreen(session = session, overlay = overlay, actions = homeActions)
                     }
                     entry<Screen.VrKo>(swipeDismiss = swipeBack) {
                         VrKoScreen(state = session, actions = vrKoActions)
@@ -230,9 +230,10 @@ internal fun GhostlockApp(
 @Composable
 private fun MainScreen(
     session: SessionState,
+    overlay: OverlayState,
     actions: HomeActions,
 ) {
-    HomeScreen(state = session, actions = actions)
+    HomeScreen(state = session, overlay = overlay, actions = actions)
 }
 
 @Composable
@@ -502,6 +503,35 @@ private fun GhostlockDialog(
                             onClick = actions::onDialogDismiss,
                         )
                         Spacer(modifier = Modifier.width(12.dp))
+                        TextButton(
+                            modifier = Modifier.weight(1f),
+                            text = stringResource(dialog.confirmLabelRes),
+                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            onClick = { actions.onDialogConfirm(dialog.value) },
+                        )
+                    }
+                }
+
+
+                is AppDialog.DitingCommand -> {
+                    TextField(
+                        value = dialog.value,
+                        onValueChange = actions::onDialogInputChange,
+                        label = stringResource(dialog.labelRes),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp)
+                    ) {
+                        TextButton(
+                            modifier = Modifier.weight(1f),
+                            text = stringResource(R.string.cancel),
+                            onClick = actions::onDialogDismiss,
+                        )
+                        Spacer(Modifier.width(12.dp))
                         TextButton(
                             modifier = Modifier.weight(1f),
                             text = stringResource(dialog.confirmLabelRes),

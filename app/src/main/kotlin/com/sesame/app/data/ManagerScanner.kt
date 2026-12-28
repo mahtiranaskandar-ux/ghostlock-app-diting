@@ -152,6 +152,12 @@ object ManagerScanner {
          * assets, so the resolver uses the release mirror.
          */
         val kmis: List<String> = emptyList(),
+        /**
+         * Installed APK paths of this package (base + splits), for routes that
+         * must extract an installed payload such as the KSU module asset.
+         * Detection never extracts anything.
+         */
+        val apkPaths: List<String> = emptyList(),
     ) {
         /**
          * The static late-load interface **and** one manager-owned fact: KMI
@@ -318,6 +324,10 @@ object ManagerScanner {
     ): List<Candidate> {
         val out = ArrayList<Candidate>()
         var ksudFound = false
+        val apkPaths = buildList {
+            app.sourceDir?.takeIf { it.isNotBlank() }?.let { add(it) }
+            app.splitSourceDirs?.forEach { if (it.isNotBlank() && it !in this) add(it) }
+        }
         val nativeDir = app.nativeLibraryDir?.let { dir -> runCatching { File(dir).listFiles() }.getOrNull() }
         if (nativeDir != null) {
             for (file in nativeDir) {
@@ -327,7 +337,7 @@ object ManagerScanner {
                     size = file.length(),
                     open = { runCatching { FileInputStream(file) }.getOrNull() },
                 )
-                val candidate = candidateFrom(source, pkg, label) ?: continue
+                val candidate = candidateFrom(source, pkg, label, apkPaths) ?: continue
                 out += candidate
                 ksudFound = true
             }
@@ -337,7 +347,7 @@ object ManagerScanner {
          * native dir can be empty. Unknown forks keep the native-dir scan. */
         if (!ksudFound && probed) {
             for (source in apkPayloads(app)) {
-                val candidate = candidateFrom(source, pkg, label) ?: continue
+                val candidate = candidateFrom(source, pkg, label, apkPaths) ?: continue
                 out += candidate
                 ksudFound = true
             }
@@ -352,12 +362,18 @@ object ManagerScanner {
                 builtin = pkg in BUILTIN,
                 lateLoadToken = false,
                 allowShellToken = false,
+                apkPaths = apkPaths,
             )
         }
         return out
     }
 
-    private fun candidateFrom(source: PayloadSource, pkg: String, label: String): Candidate? {
+    private fun candidateFrom(
+        source: PayloadSource,
+        pkg: String,
+        label: String,
+        apkPaths: List<String>,
+    ): Candidate? {
         if (source.size > MAX_SCAN_BYTES) return null
         if (!isExecutableShaped(source)) return null
         val payload = scanPayload(source)
@@ -371,6 +387,7 @@ object ManagerScanner {
             allowShellToken = payload.tokens.allowShell,
             supportedKmisToken = payload.tokens.supportedKmis,
             kmis = payload.kmis,
+            apkPaths = apkPaths,
         )
     }
 

@@ -32,4 +32,6 @@ data class OverlayState(
     val dialog: AppDialog? = null,
     val stridePicker: StridePickerUiState? = null,
     val carrierPicker: CarrierPickerUiState? = null,
+    /** True while a rootserver command or stop round-trip is in flight. */
+    val ditingBusy: Boolean = false,
 )

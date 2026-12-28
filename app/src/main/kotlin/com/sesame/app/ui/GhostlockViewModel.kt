@@ -17,6 +17,8 @@ import com.sesame.app.R
 import com.sesame.app.RunStatusService
 import com.sesame.app.data.BundledModule
 import com.sesame.app.data.CarrierNodes
+import com.sesame.app.data.Diting99491
+import com.sesame.app.data.DitingPreflight
 import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
 import com.sesame.app.data.ScratchInAnchor
@@ -35,6 +37,14 @@ import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.CrashEvidenceInfo
+import com.sesame.app.domain.model.DitingCommandResult
+import com.sesame.app.domain.model.DitingPhase
+import com.sesame.app.domain.model.DitingPreflightFailure
+import com.sesame.app.domain.model.DitingPreflightResult
+import com.sesame.app.domain.model.DitingRunResult
+import com.sesame.app.domain.model.DitingSessionSnapshot
+import com.sesame.app.domain.model.DitingStopResult
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.ExtractAnswer
 import com.sesame.app.domain.model.ExtractPlanOption
 import com.sesame.app.domain.model.ExtractProbe
@@ -189,6 +199,9 @@ private val ToneTag = Regex("<(b|k|s|-)> ")
 /** A stored log can be long; the sheet replays its tail. */
 private const val MaxReplayedLogLines = 4000
 
+/** Bound the root-command output mirrored into the in-memory log sheet. */
+private const val MaxDitingCommandLogLines = 200
+
 /** Logcat tag for the debug-only derivation check (`derive_test`). */
 private const val DeriveTestTag = "GhostlockDerive"
 
@@ -251,6 +264,8 @@ class GhostlockViewModel(
         override fun openParameters() = onOpenParameters()
         override fun selectBuiltinAuto() = onSelectBuiltinProfile(null)
         override fun clearImport() = onClearExternalProfile()
+        override fun openDitingCommand() = this@GhostlockViewModel.openDitingCommandDialog()
+        override fun stopDiting() = this@GhostlockViewModel.stopDitingRun()
     }
 
     private val runSettingsActionsImpl = object : RunSettingsActions {
@@ -542,6 +557,8 @@ class GhostlockViewModel(
                         module = config.module,
                         moduleAssetVerified = moduleAssetVerified,
                         moduleManager = moduleManager,
+                        ditingRootserverAvailable = config.ditingRootserverAvailable,
+                        ditingKsuHandoffAvailable = config.ditingKsuHandoffAvailable,
                     ),
                 ),
             )
@@ -1329,6 +1346,8 @@ class GhostlockViewModel(
                         dirtyFragSelectable = config.dirtyFragSelectable,
                         dirtyFragOn = config.dirtyFragOn,
                         pipelineOrder = config.pipelineOrder,
+                        ditingRootserverAvailable = config.ditingRootserverAvailable,
+                        ditingKsuHandoffAvailable = config.ditingKsuHandoffAvailable,
                     ),
                 ),
             )
@@ -1365,10 +1384,12 @@ class GhostlockViewModel(
     }
 
     fun onRun() {
-        if (resolvedProfile?.selectedRoute == Timer98260.BLOCK_KEY) {
-            onRunTimer()
-        } else {
-            runExploit()
+        val route = resolvedProfile?.selectedRoute
+        val diting = DitingVariant.ofRoute(route)
+        when {
+            route == Timer98260.BLOCK_KEY -> onRunTimer()
+            diting != null -> onRunDiting(diting)
+            else -> runExploit()
         }
     }
 
@@ -1409,11 +1430,19 @@ class GhostlockViewModel(
     ) {
         val snapshot = kernelSnapshot ?: return
         val release = snapshot.kernelRelease
-        val selected = if (backend == Timer98260.BLOCK_KEY) Timer98260.BLOCK_KEY else syscall
+        val diting = DitingVariant.ofRoute(backend)
+        val selected = when {
+            backend == Timer98260.BLOCK_KEY -> Timer98260.BLOCK_KEY
+            diting != null -> backend
+            else -> syscall
+        }
         if (selected == null) return
         viewModelScope.launch(Dispatchers.IO) {
             var routeStored = true
-            if (syscall != null) {
+            /* GhostLock's syscall/carrier/lock/DirtyFrag choices remain the
+             * native editor's state. A Diting pick never rewrites them and is
+             * never saved as a syscall. */
+            if (syscall != null && diting == null) {
                 routeStored = runCatching {
                     profileController.selectRoute(release, syscall)
                 }.getOrDefault(false)
@@ -1429,17 +1458,19 @@ class GhostlockViewModel(
             }
             runCatching { profileController.selectRoute(release, selected) }
             withContext(Dispatchers.Main) {
-                if (!routeStored && syscall != null) {
+                if (!routeStored && syscall != null && diting == null) {
                     appendLog("route: $syscall is not viable; using the default")
                 }
                 appendLog("route: $selected")
-                if (syscall != null && carrier != null && selected != Timer98260.BLOCK_KEY) {
+                if (diting == null && syscall != null && carrier != null &&
+                    selected != Timer98260.BLOCK_KEY
+                ) {
                     appendLog("carrier: $syscall $carrier")
                 }
-                if (lockSource != null && selected != Timer98260.BLOCK_KEY) {
+                if (diting == null && lockSource != null && selected != Timer98260.BLOCK_KEY) {
                     appendLog("lock source: $lockSource")
                 }
-                if (dirtyFragOn != null) {
+                if (diting == null && dirtyFragOn != null) {
                     appendLog(
                         "pipeline: dirtyfrag " +
                             if (dirtyFragOn) "on" else "off (GhostLock only)",
@@ -1642,6 +1673,469 @@ class GhostlockViewModel(
                     }
                     endOperation()
                     send(GhostlockEffect.KeepScreenAwake(false))
+                }
+            }
+        }
+    }
+
+    /* ---- Diting/Garnet CVE-2026-99491 routes (exact release only) ---- */
+
+    private fun updateDitingSession(
+        transform: (DitingSessionSnapshot) -> DitingSessionSnapshot,
+    ) {
+        mutableState.update { state ->
+            state.copy(session = state.session.copy(diting = transform(state.session.diting)))
+        }
+    }
+
+    private fun showTextNotice(
+        titleRes: Int,
+        message: String,
+        docUrl: String? = null,
+    ) {
+        mutableState.update {
+            it.copy(
+                overlay = it.overlay.copy(
+                    dialog = AppDialog.Notice(
+                        titleRes = titleRes,
+                        message = message,
+                        docUrl = docUrl,
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun showDitingRebootNotice(message: String? = null) {
+        val base = application.getString(R.string.diting_reboot_first_message)
+        showTextNotice(
+            R.string.diting_reboot_first_title,
+            if (message.isNullOrBlank()) base else "$base\n$message",
+        )
+    }
+
+    private fun ditingFailureMessageRes(failure: DitingPreflightFailure): Int = when (failure) {
+        DitingPreflightFailure.RELEASE_MISMATCH -> R.string.diting_failure_release_mismatch
+        DitingPreflightFailure.ROUTE_NOT_DECLARED -> R.string.diting_failure_route_not_declared
+        DitingPreflightFailure.SHIZUKU_NOT_READY -> R.string.diting_failure_shizuku_not_ready
+        DitingPreflightFailure.SHELL_ENVIRONMENT_INVALID ->
+            R.string.diting_failure_shell_environment_invalid
+        DitingPreflightFailure.SELINUX_NOT_ENFORCING -> R.string.diting_failure_selinux_not_enforcing
+        DitingPreflightFailure.UPTIME_TOO_LOW -> R.string.diting_failure_uptime_too_low
+        DitingPreflightFailure.BOOT_ID_UNREADABLE -> R.string.diting_failure_boot_id_unreadable
+        DitingPreflightFailure.TRACEFS_DENIED -> R.string.diting_failure_tracefs_denied
+        DitingPreflightFailure.UHID_MISSING -> R.string.diting_failure_uhid_missing
+        DitingPreflightFailure.KSU_ALREADY_LOADED -> R.string.diting_failure_ksu_already_loaded
+        DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE ->
+            R.string.diting_failure_ksu_manager_unavailable
+        DitingPreflightFailure.KSU_PAYLOAD_MISSING -> R.string.diting_failure_ksu_payload_missing
+        DitingPreflightFailure.SYMS_ASSET_INVALID -> R.string.diting_failure_syms_asset_invalid
+    }
+
+    private fun showDitingPreflightBlocked(blocked: DitingPreflightResult.Blocked) {
+        if (blocked.failure == DitingPreflightFailure.SHIZUKU_NOT_READY) {
+            /* Match the timer route's install / start / grant guidance; the
+             * Diting preflight itself remains the authority on the refusal. */
+            val status = runCatching { repository.shizukuShellStatus() }
+                .getOrDefault(ShizukuStatus.NOT_RUNNING)
+            val installed = runCatching { repository.shizukuInstalled() }.getOrDefault(false)
+            when (timerShizukuBlocker(status, installed)) {
+                TimerShizukuBlocker.MISSING -> showTextNotice(
+                    R.string.timer_shizuku_missing_title,
+                    application.getString(R.string.diting_shizuku_missing_message),
+                    docUrl = SHIZUKU_URL,
+                )
+
+                TimerShizukuBlocker.NOT_RUNNING -> showTextNotice(
+                    R.string.timer_shizuku_not_running_title,
+                    application.getString(R.string.diting_shizuku_not_running_message),
+                )
+
+                TimerShizukuBlocker.PERMISSION -> showTextNotice(
+                    R.string.timer_shizuku_permission_title,
+                    application.getString(R.string.diting_shizuku_permission_message),
+                )
+
+                null -> showTextNotice(
+                    R.string.diting_preflight_title,
+                    application.getString(ditingFailureMessageRes(blocked.failure)),
+                )
+            }
+            return
+        }
+        val base = application.getString(ditingFailureMessageRes(blocked.failure))
+        val detail = blocked.reasons.filter { it.isNotBlank() }.joinToString("\n")
+        showTextNotice(
+            R.string.diting_preflight_title,
+            if (detail.isEmpty()) base else "$base\n$detail",
+        )
+    }
+
+    private fun onRunDiting(variant: DitingVariant) {
+        kernelSnapshot ?: return
+        if (!repository.ditingRunAllowed()) {
+            appendLog("<s> a Garnet/Diting attempt already ran on this boot; reboot before retrying")
+            updateDitingSession {
+                it.copy(
+                    phase = DitingPhase.NEEDS_REBOOT,
+                    variant = variant,
+                    rootActive = false,
+                    handoffComplete = false,
+                    canRunCommand = false,
+                    message = application.getString(R.string.diting_reboot_first_message),
+                )
+            }
+            showDitingRebootNotice()
+            return
+        }
+        viewModelScope.launch {
+            val preflight = runCatching {
+                withContext(Dispatchers.IO) { repository.preflightDiting(variant) }
+            }.getOrElse { error ->
+                appendLog("<s> Garnet/Diting pre-flight failed: ${error.message}")
+                showTextNotice(
+                    R.string.diting_preflight_title,
+                    error.message ?: "Diting pre-flight failed",
+                )
+                return@launch
+            }
+            val passed = when (preflight) {
+                is DitingPreflightResult.Blocked -> {
+                    appendLog(
+                        "<s> Garnet/Diting pre-flight blocked: " +
+                            DitingPreflight.failureMessage(preflight.failure),
+                    )
+                    preflight.reasons.forEach { appendLog("<s> $it") }
+                    showDitingPreflightBlocked(preflight)
+                    return@launch
+                }
+
+                is DitingPreflightResult.Passed -> preflight
+            }
+            if (!repository.ditingRunAllowed()) {
+                appendLog("<s> a Garnet/Diting attempt already ran on this boot; reboot before retrying")
+                updateDitingSession {
+                    it.copy(
+                        phase = DitingPhase.NEEDS_REBOOT,
+                        variant = variant,
+                        rootActive = false,
+                        handoffComplete = false,
+                        canRunCommand = false,
+                        message = application.getString(R.string.diting_reboot_first_message),
+                    )
+                }
+                showDitingRebootNotice()
+                return@launch
+            }
+            if (!beginOperation()) return@launch
+            clearLog()
+            passed.appList?.let { appendLog("<k> handoff: $it") }
+            send(GhostlockEffect.KeepScreenAwake(true))
+            updateDitingSession {
+                DitingSessionSnapshot(
+                    phase = DitingPhase.STARTING,
+                    variant = variant,
+                    rootActive = false,
+                    handoffComplete = false,
+                    canRunCommand = false,
+                )
+            }
+            mutableState.update {
+                it.copy(
+                    session = it.session.copy(
+                        run = it.session.run.copy(
+                            status = RunStatus.Running,
+                            startedAtMs = System.currentTimeMillis(),
+                        ),
+                    ),
+                )
+            }
+            RunStatusService.start(
+                application,
+                application.getString(R.string.run_notif_running_text),
+            )
+            val variantLabel = if (variant == DitingVariant.KSU_HANDOFF) {
+                "Garnet/Diting KernelSU handoff"
+            } else {
+                "Garnet/Diting temporary rootserver"
+            }
+            appendLog("==== start $variantLabel route=${variant.route} ====")
+            appendLog(
+                "<s> one Garnet/Diting attempt per boot; " +
+                    "a launched attempt needs a reboot before retrying",
+            )
+            withContext(Dispatchers.IO) {
+                try {
+                    val result = runCatching {
+                        repository.runDiting(
+                            variant,
+                            passed.bootId,
+                            passed.ksuPlan,
+                            ::appendLog,
+                        )
+                    }.getOrElse { error ->
+                        appendLog("<s> error: ${error.message}")
+                        DitingRunResult(
+                            code = 1,
+                            message = error.message ?: "Diting run failed",
+                        )
+                    }
+                    val success = result.code == 0 && result.proofOk
+                    appendLog(
+                        when {
+                            success && variant == DitingVariant.ROOTSERVER ->
+                                "result: Garnet/Diting rootserver active (uid=0 verified)"
+                            success ->
+                                "result: Garnet/Diting KernelSU handoff complete (uid=0 verified)"
+                            result.code == com.sesame.app.data.DitingRunContract.NOT_STARTED ->
+                                "result: Garnet/Diting did not start: ${result.message}"
+                            result.code == com.sesame.app.data.DitingRunContract.REFUSED ->
+                                "result: Garnet/Diting refused: ${result.message}"
+                            else ->
+                                "result: Garnet/Diting failed: ${result.message}"
+                        },
+                    )
+                    appendLog("exit code=${result.code}")
+                    finishRunStatus(result.code, ditingOutcome = success)
+                    if (success) {
+                        updateDitingSession { current ->
+                            current.copy(
+                                phase = if (variant == DitingVariant.ROOTSERVER) {
+                                    DitingPhase.ROOT_ACTIVE
+                                } else {
+                                    DitingPhase.HANDOFF_DONE
+                                },
+                                variant = variant,
+                                rootActive = variant == DitingVariant.ROOTSERVER,
+                                handoffComplete = variant == DitingVariant.KSU_HANDOFF,
+                                canRunCommand = variant == DitingVariant.ROOTSERVER,
+                                message = result.message,
+                            )
+                        }
+                    } else {
+                        when (result.code) {
+                            com.sesame.app.data.DitingRunContract.NOT_STARTED -> {
+                                /* The service refused before launching the
+                                 * binary (and cleared the boot pref): clean
+                                 * Idle, with the reason in a notice. */
+                                updateDitingSession {
+                                    DitingSessionSnapshot(
+                                        phase = DitingPhase.IDLE,
+                                        variant = variant,
+                                        message = result.message,
+                                    )
+                                }
+                                showTextNotice(
+                                    R.string.diting_preflight_title,
+                                    result.message.ifBlank {
+                                        application.getString(
+                                            ditingFailureMessageRes(
+                                                DitingPreflightFailure.SHIZUKU_NOT_READY,
+                                            ),
+                                        )
+                                    },
+                                )
+                            }
+
+                            else -> {
+                                updateDitingSession { current ->
+                                    current.copy(
+                                        phase = DitingPhase.NEEDS_REBOOT,
+                                        variant = variant,
+                                        rootActive = false,
+                                        handoffComplete = false,
+                                        canRunCommand = false,
+                                        message = result.message,
+                                    )
+                                }
+                                showDitingRebootNotice(result.message)
+                            }
+                        }
+                    }
+                } finally {
+                    if (mutableState.value.session.run.status == RunStatus.Running) {
+                        finishRunStatus(-1, ditingOutcome = false)
+                    }
+                    endOperation()
+                    send(GhostlockEffect.KeepScreenAwake(false))
+                }
+            }
+        }
+    }
+
+    fun openDitingCommandDialog() {
+        val snapshot = state.value.session.diting
+        if (!snapshot.rootActive || !snapshot.canRunCommand) return
+        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
+        mutableState.update {
+            it.copy(
+                overlay = it.overlay.copy(dialog = AppDialog.DitingCommand()),
+            )
+        }
+    }
+
+    private fun submitDitingCommand(dialog: AppDialog.DitingCommand, value: String) {
+        val snapshot = state.value.session.diting
+        if (!snapshot.rootActive || !snapshot.canRunCommand) {
+            dismissDialog()
+            return
+        }
+        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
+        val command = value.trimEnd('\r', '\n')
+        if (!Diting99491.isValidCommand(command)) {
+            send(GhostlockEffect.ToastText(application.getString(R.string.diting_command_invalid)))
+            mutableState.update { current ->
+                current.copy(
+                    overlay = current.overlay.copy(dialog = dialog.copy(value = value)),
+                )
+            }
+            return
+        }
+        dismissDialog()
+        mutableState.update {
+            it.copy(overlay = it.overlay.copy(ditingBusy = true))
+        }
+        viewModelScope.launch {
+            try {
+                appendLog("<b> root command: $command")
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { repository.ditingCommand(command) }
+                }.getOrElse { error ->
+                    DitingCommandResult(
+                        ok = false,
+                        message = error.message ?: "Diting command failed",
+                    )
+                }
+                appendDitingCommandResult(result)
+                if (result.ok) {
+                    val first = result.output.lineSequence()
+                        .map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() }
+                        ?.take(120)
+                    val summary = when {
+                        result.exitCode == null || result.exitCode == 0 ->
+                            first ?: "root command succeeded"
+                        else -> "root command exit=${result.exitCode}" +
+                            (first?.let { " · $it" }.orEmpty())
+                    }
+                    updateDitingSession {
+                        it.copy(phase = DitingPhase.ROOT_ACTIVE, message = summary)
+                    }
+                } else if (ditingSessionEnded(result.message)) {
+                    updateDitingSession {
+                        it.copy(
+                            phase = DitingPhase.NEEDS_REBOOT,
+                            rootActive = false,
+                            handoffComplete = false,
+                            canRunCommand = false,
+                            message = result.message,
+                        )
+                    }
+                    showDitingRebootNotice(result.message)
+                } else {
+                    updateDitingSession {
+                        it.copy(
+                            message = result.message.ifBlank {
+                                "root command exit=${result.exitCode}"
+                            },
+                        )
+                    }
+                }
+            } finally {
+                mutableState.update {
+                    it.copy(overlay = it.overlay.copy(ditingBusy = false))
+                }
+            }
+        }
+    }
+
+    private fun appendDitingCommandResult(result: DitingCommandResult) {
+        if (result.status.isNotBlank()) appendLog("status: ${result.status}")
+        val lines = result.output.lineSequence().filter { it.isNotBlank() }.toList()
+        lines.take(MaxDitingCommandLogLines).forEach { appendLog(it) }
+        if (lines.size > MaxDitingCommandLogLines) {
+            appendLog("… ${lines.size - MaxDitingCommandLogLines} more output line(s)")
+        }
+        if (result.ok) {
+            appendLog("exit code=${result.exitCode ?: 0}")
+        } else {
+            appendLog(
+                "<s> root command failed: " +
+                    result.message.ifBlank { "exit code=${result.exitCode}" },
+            )
+        }
+        mutableState.update {
+            it.copy(
+                session = it.session.copy(
+                    run = it.session.run.copy(
+                        sheetVisible = true,
+                        sheetDismissible = !running,
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun ditingSessionEnded(message: String): Boolean {
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("no active diting rootserver session") ||
+            lower.contains("boot_id changed") ||
+            lower.contains("ttl elapsed") ||
+            lower.contains("rootserver exited before replying") ||
+            lower.contains("rootserver session ended")
+    }
+
+    fun stopDitingRun() {
+        val snapshot = state.value.session.diting
+        if (!snapshot.rootActive && snapshot.phase != DitingPhase.ROOT_ACTIVE) return
+        if (state.value.overlay.ditingBusy || state.value.session.run.running) return
+        updateDitingSession {
+            it.copy(
+                phase = DitingPhase.STOPPING,
+                canRunCommand = false,
+                message = "",
+            )
+        }
+        mutableState.update {
+            it.copy(overlay = it.overlay.copy(ditingBusy = true))
+        }
+        viewModelScope.launch {
+            try {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { repository.stopDiting() }
+                }.getOrElse { error ->
+                    DitingStopResult(false, error.message ?: "Diting stop failed")
+                }
+                if (result.ok) {
+                    updateDitingSession { current ->
+                        DitingSessionSnapshot(
+                            phase = DitingPhase.IDLE,
+                            variant = current.variant,
+                            message = result.message,
+                        )
+                    }
+                    appendLog("<k> Garnet/Diting rootserver stopped: ${result.message}")
+                    send(GhostlockEffect.Toast(R.string.diting_stop_done))
+                } else {
+                    updateDitingSession { current ->
+                        current.copy(
+                            phase = DitingPhase.NEEDS_REBOOT,
+                            rootActive = false,
+                            handoffComplete = false,
+                            canRunCommand = false,
+                            message = result.message,
+                        )
+                    }
+                    appendLog("<s> Garnet/Diting stop failed: ${result.message}")
+                    val base = application.getString(R.string.diting_reboot_first_message)
+                    showTextNotice(
+                        R.string.diting_stop_failed_title,
+                        if (result.message.isBlank()) base else "$base\n${result.message}",
+                    )
+                }
+            } finally {
+                mutableState.update {
+                    it.copy(overlay = it.overlay.copy(ditingBusy = false))
                 }
             }
         }
@@ -1926,11 +2420,15 @@ class GhostlockViewModel(
         finishCarrierPrompt(token, null)
     }
 
-    /** Terminal run status for the sheet footer and the result notification. */
-    private fun finishRunStatus(code: Int) {
+    /**
+     * Terminal run status for the sheet footer and the result notification.
+     * [ditingOutcome] is non-null only for a Diting/Garnet run: its success is
+     * the service's proof gate, not the native/timer log markers.
+     */
+    private fun finishRunStatus(code: Int, ditingOutcome: Boolean? = null) {
         val text = mutableState.value.session.run.logLines.joinToString("\n") { it.text }
         val dirtyfrag = text.contains("pipeline=dirtyfrag")
-        val rooted = code == 0 && (
+        val rooted = ditingOutcome ?: (code == 0 && (
             text.contains("KernelSU ready") ||
                 text.contains("root manager ready") ||
                 text.contains("HANDOFF-SUMMARY handoff=ok") ||
@@ -1938,9 +2436,10 @@ class GhostlockViewModel(
                 /* The timer route's own success markers, vetoed by its own
                  * child failure lines (see TimerVerdict.rootedEvidence). */
                 com.sesame.app.shizuku.TimerVerdict.rootedEvidence(text)
-            )
+            ))
         val message = application.getString(
             when {
+                ditingOutcome == true -> R.string.run_notif_success_text_diting
                 code == TimerVerdict.LayoutLost -> R.string.timer_notif_layout_text
                 code == TimerVerdict.TimingMiss -> R.string.timer_notif_timing_text
                 code == RunVerdict.LayoutLost -> R.string.run_notif_layout_text
@@ -1962,7 +2461,7 @@ class GhostlockViewModel(
          * repairs them; when that load did not run or failed, only a reboot
          * does. The prompt is a safety net, not a run verdict: a completed run
          * whose fixup landed never shows it. */
-        if (RunSafety.needsRebootPrompt(text, code)) {
+        if (ditingOutcome == null && RunSafety.needsRebootPrompt(text, code)) {
             appendLog("warning: the page-free W1 left SELinux policy capabilities modified; reboot to restore them")
             showNotice(R.string.reboot_recommended_title, R.string.reboot_recommended_message)
             RunStatusService.rebootRecommended(
@@ -2671,12 +3170,21 @@ class GhostlockViewModel(
     }
 
     fun onDialogInputChange(value: String) = mutableState.update { state ->
-        val input = state.overlay.dialog as? AppDialog.Input ?: return@update state
-        state.copy(overlay = state.overlay.copy(dialog = input.copy(value = value)))
+        when (val dialog = state.overlay.dialog) {
+            is AppDialog.Input ->
+                state.copy(overlay = state.overlay.copy(dialog = dialog.copy(value = value)))
+            is AppDialog.DitingCommand ->
+                state.copy(overlay = state.overlay.copy(dialog = dialog.copy(value = value)))
+            else -> state
+        }
     }
 
     fun onDialogConfirm(value: String) {
         val dialog = state.value.overlay.dialog
+        if (dialog is AppDialog.DitingCommand) {
+            submitDitingCommand(dialog, value)
+            return
+        }
         val selectUri = pendingSelectUri
         pendingSelectUri = null
         val question = pendingQuestion
@@ -3175,6 +3683,8 @@ class GhostlockViewModel(
                         module = loaded?.module,
                         moduleAssetVerified = moduleState.first,
                         moduleManager = moduleState.second,
+                        ditingRootserverAvailable = loaded?.ditingRootserverAvailable ?: false,
+                        ditingKsuHandoffAvailable = loaded?.ditingKsuHandoffAvailable ?: false,
                     ),
                 ),
                 report = it.report.copy(

@@ -57,4 +57,16 @@ interface IGhostlockUserService {
      * the app can refuse a profile lacking the optional kptr_restrict symbol
      * before starting an armed-guard/kptr=2 run. */
     String probeGuardRuntime() = 10;
+
+    /* Diting/Garnet CVE-2026-99491 boundary. Facts are the shell-side
+     * preflight inputs; startDiting builds and runs the fixed argv itself
+     * (never shell-interpreted). ksuPlan is
+     * [libksudSpec, libksudSha256, koSpec, koSha256] or empty for the
+     * temporary-root variant. The callback reports the start/run outcome;
+     * a successful temporary-root run keeps the rootserver session alive
+     * in this service until ditingCommand/stopDiting/rebuild cleanup. */
+    String[] readDitingFacts() = 11;
+    void startDiting(String variant, String bootId, in String[] ksuPlan, IGhostlockCallback callback) = 12;
+    String ditingCommand(String command) = 13;
+    String stopDiting() = 14;
 }

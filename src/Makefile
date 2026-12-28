@@ -146,13 +146,38 @@ TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c cor
 TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
-.PHONY: all ghostlock dfprobe timer clean product
+# --- Diting CVE-2026-99491 temporary-root / KSU handoff tools -------------
+# Two standalone aarch64 PIE executables delivered through Shizuku like the
+# timer tool. API 24 matches the Diting tool's fixed NDK boundary; both are
+# compiled from the vendored generated source set in src/diting/.
+DITING_API ?= 24
+DITING_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(DITING_API)-clang
+DITING_SRC := diting/exp.c diting/ko_patch.c diting/ksu_boot.c
+DITING_HDR := diting/ksu_boot.h
+DITING_FLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -fPIE -fstack-protector-strong
+DITING_LDFLAGS := -pie
+DITING_BIN := $(NATIVE_BUILD_DIR)/exp
+DITING_KSU_BIN := $(NATIVE_BUILD_DIR)/exp-ksu
+
+.PHONY: all ghostlock dfprobe timer diting clean product
 
 all: ghostlock
 
 ghostlock: $(GHOSTLOCK_BIN)
 
 timer: $(TIMER_BIN)
+diting: $(DITING_BIN) $(DITING_KSU_BIN)
+
+$(DITING_BIN): $(DITING_SRC) $(DITING_HDR) Makefile
+	@echo "Using Diting compiler: $(DITING_CC)"
+	@mkdir -p $(dir $@)
+	$(DITING_CC) $(DITING_FLAGS) $(DITING_LDFLAGS) -DDITING_NO_KSU \
+	  -o $@ $(DITING_SRC)
+
+$(DITING_KSU_BIN): $(DITING_SRC) $(DITING_HDR) Makefile
+	@echo "Using Diting compiler: $(DITING_CC)"
+	@mkdir -p $(dir $@)
+	$(DITING_CC) $(DITING_FLAGS) $(DITING_LDFLAGS) -o $@ $(DITING_SRC)
 
 $(TIMER_BIN): $(TIMER_SRC) $(TIMER_HDR) $(HANDOFF_HDR) Makefile
 	@echo "Using timer compiler: $(TIMER_CC)"

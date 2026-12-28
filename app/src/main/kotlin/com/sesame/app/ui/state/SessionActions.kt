@@ -23,6 +23,12 @@ interface HomeActions {
 
     /** Remove an unusable imported copy; the bundle (or nothing) applies next. */
     fun clearImport()
+
+    /** Open the root command input for an active Diting temporary rootserver. */
+    fun openDitingCommand()
+
+    /** Stop the active Diting rootserver and clean its private run dir. */
+    fun stopDiting()
 }
 
 interface RunSettingsActions {

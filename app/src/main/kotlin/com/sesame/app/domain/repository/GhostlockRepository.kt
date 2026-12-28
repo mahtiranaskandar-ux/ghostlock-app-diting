@@ -6,6 +6,12 @@ import com.sesame.app.domain.model.ExtractAnswer
 import com.sesame.app.domain.model.ExtractQuestion
 import com.sesame.app.domain.model.GenerationResult
 import com.sesame.app.domain.model.DebugSettings
+import com.sesame.app.domain.model.DitingCommandResult
+import com.sesame.app.domain.model.DitingKsuPlan
+import com.sesame.app.domain.model.DitingPreflightResult
+import com.sesame.app.domain.model.DitingRunResult
+import com.sesame.app.domain.model.DitingStopResult
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
@@ -190,6 +196,38 @@ interface GhostlockRepository {
 
     /** False when a timer attempt already ran on this boot; a reboot is required. */
     fun timerRunAllowed(): Boolean
+
+    /* ---- Diting/Garnet CVE-2026-99491 routes (exact release only) ---- */
+
+    /**
+     * The Diting-specific run-start pre-flight: exact release and profile
+     * declaration, shell facts through Shizuku, the bundled symbol asset, and
+     * for the KSU handoff the strict installed-manager payload plan. Never
+     * modifies the native/timer preflight.
+     */
+    suspend fun preflightDiting(variant: DitingVariant): DitingPreflightResult
+
+    /**
+     * Runs one Diting variant through the UserService with the fixed argv.
+     * Arms the independent Diting boot preference at launch; clears it only
+     * when the service refused before launching the binary
+     * ([com.sesame.app.data.DitingRunContract.NOT_STARTED]).
+     */
+    suspend fun runDiting(
+        variant: DitingVariant,
+        bootId: String,
+        ksuPlan: DitingKsuPlan?,
+        onLog: (String) -> Unit,
+    ): DitingRunResult
+
+    /** Sends one command line to the active temporary-root rootserver. */
+    suspend fun ditingCommand(command: String): DitingCommandResult
+
+    /** Stops the active rootserver and removes its marked private run dir. */
+    suspend fun stopDiting(): DitingStopResult
+
+    /** False when a Diting attempt already ran on this boot; reboot required. */
+    fun ditingRunAllowed(): Boolean
 
     /**
      * The live Shizuku status, independent of the native run's toggle. The

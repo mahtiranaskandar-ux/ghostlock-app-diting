@@ -11,3 +11,22 @@ enum class RouteKind(val wire: UInt, val token: String) {
     MULTICAST_WAITER(3u, "multicast_waiter"),
     SIGRETURN(4u, "sigreturn"),
 }
+
+/**
+ * The explicit engine that owns a route candidate. Native syscalls, the timer
+ * backend and the two Diting variants are distinct engines: a boolean
+ * `timer` flag cannot tell Diting apart from native and must not decide
+ * command dispatch or persistence.
+ */
+enum class RouteEngine {
+    NATIVE,
+    TIMER,
+    DITING_ROOTSERVER,
+    DITING_KSU,
+    ;
+
+    val isNative: Boolean get() = this == NATIVE
+    val isTimer: Boolean get() = this == TIMER
+    val isDiting: Boolean get() = this == DITING_ROOTSERVER || this == DITING_KSU
+    val ditingKsuHandoff: Boolean get() = this == DITING_KSU
+}

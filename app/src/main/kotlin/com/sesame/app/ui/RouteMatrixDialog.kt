@@ -48,6 +48,7 @@ import com.sesame.app.R
 import com.sesame.app.data.profile.LockSources
 import com.sesame.app.data.profile.RouteCarriers
 import com.sesame.app.data.profile.Timer98260
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.LockState
 import com.sesame.app.ui.state.OverlayActions
 import com.sesame.app.ui.state.SessionState
@@ -89,10 +90,19 @@ internal fun RouteMatrixContent(
     lock: LockState?,
 ) {
     val support = state.support
-    val nativeRoutes = support.routeCandidates.filterNot { it.timer }
-    val timerCandidate = support.routeCandidates.firstOrNull { it.timer }
+    val nativeRoutes = support.routeCandidates.filter { it.isNative }
+    val timerCandidate = support.routeCandidates.firstOrNull { it.isTimer }
+    val ditingCandidates = listOf(
+        DitingVariant.ROOTSERVER,
+        DitingVariant.KSU_HANDOFF,
+    ).mapNotNull { variant ->
+        support.routeCandidates.firstOrNull { it.name == variant.route && it.isDiting }
+    }
     val currentIsTimer = support.selectedRoute != null &&
-        support.routeCandidates.firstOrNull { it.name == support.selectedRoute }?.timer == true
+        support.routeCandidates.firstOrNull { it.name == support.selectedRoute }?.isTimer == true
+    val currentDitingRoute = support.selectedRoute?.takeIf { name ->
+        ditingCandidates.any { it.name == name }
+    }
 
     fun carriersOf(syscall: String?): List<String> =
         nativeRoutes.firstOrNull { it.name == syscall }?.carriers?.takeIf { it.isNotEmpty() }
@@ -120,7 +130,11 @@ internal fun RouteMatrixContent(
     var draft by remember {
         mutableStateOf(
             RouteMatrixDraft(
-                backend = if (currentIsTimer) Timer98260.BLOCK_KEY else GhostLockBackend,
+                backend = when {
+                    currentIsTimer -> Timer98260.BLOCK_KEY
+                    currentDitingRoute != null -> currentDitingRoute
+                    else -> GhostLockBackend
+                },
                 syscall = initialSyscall,
                 carrier = support.selectedCarrier?.takeIf { it in carriersOf(initialSyscall) }
                     ?: carriersOf(initialSyscall).firstOrNull(),
@@ -132,6 +146,7 @@ internal fun RouteMatrixContent(
     }
 
     Column(Modifier.fillMaxWidth()) {
+        val ditingSelected = DitingVariant.ofRoute(draft.backend) != null
         BackendCard(
             selected = draft.backend == GhostLockBackend,
             onClick = { draft = draft.copy(backend = GhostLockBackend) },
@@ -170,41 +185,46 @@ internal fun RouteMatrixContent(
                         )
                     },
                 )
-                FoldedRow(
-                    label = stringResource(R.string.carrier_choice_title),
-                    options = carriersOf(draft.syscall).map { it to carrierLabel(it) },
-                    selected = draft.carrier,
-                    onSelect = { carrier ->
-                        draft = draft.copy(backend = GhostLockBackend, carrier = carrier)
-                    },
-                )
-                /* Three placements when the document states an anchor + scratch:
-                 * page-free, anchor + page, and page. A route without anchor
-                 * capability (tcp) or a document without an anchor has no
-                 * choice, so the row is not drawn. */
-                val lockOptions = lockSourcesFor(draft.syscall)
-                if (lockOptions.size > 1) {
+                /* A Garnet/Diting pick has no tuning fields in this sheet;
+                 * keep the draft's native choices untouched but hide the
+                 * native-only rows while a Diting card is selected. */
+                if (!ditingSelected) {
                     FoldedRow(
-                        label = stringResource(R.string.lock_source_choice_title),
-                        options = lockOptions.map { it to lockSourceLabel(it) },
-                        selected = draft.lockSource,
-                        onSelect = { value ->
-                            draft = draft.copy(backend = GhostLockBackend, lockSource = value)
+                        label = stringResource(R.string.carrier_choice_title),
+                        options = carriersOf(draft.syscall).map { it to carrierLabel(it) },
+                        selected = draft.carrier,
+                        onSelect = { carrier ->
+                            draft = draft.copy(backend = GhostLockBackend, carrier = carrier)
+                        },
+                    )
+                    /* Three placements when the document states an anchor + scratch:
+                     * page-free, anchor + page, and page. A route without anchor
+                     * capability (tcp) or a document without an anchor has no
+                     * choice, so the row is not drawn. */
+                    val lockOptions = lockSourcesFor(draft.syscall)
+                    if (lockOptions.size > 1) {
+                        FoldedRow(
+                            label = stringResource(R.string.lock_source_choice_title),
+                            options = lockOptions.map { it to lockSourceLabel(it) },
+                            selected = draft.lockSource,
+                            onSelect = { value ->
+                                draft = draft.copy(backend = GhostLockBackend, lockSource = value)
+                            },
+                        )
+                    }
+                    FoldedRow(
+                        label = stringResource(R.string.dirtyfrag_choice_title),
+                        options = dirtyFragOptions.map { on ->
+                            on to stringResource(
+                                if (on) R.string.dirtyfrag_on_short else R.string.dirtyfrag_off_short,
+                            )
+                        },
+                        selected = draft.dirtyFragOn,
+                        onSelect = { on ->
+                            draft = draft.copy(backend = GhostLockBackend, dirtyFragOn = on)
                         },
                     )
                 }
-                FoldedRow(
-                    label = stringResource(R.string.dirtyfrag_choice_title),
-                    options = dirtyFragOptions.map { on ->
-                        on to stringResource(
-                            if (on) R.string.dirtyfrag_on_short else R.string.dirtyfrag_off_short,
-                        )
-                    },
-                    selected = draft.dirtyFragOn,
-                    onSelect = { on ->
-                        draft = draft.copy(backend = GhostLockBackend, dirtyFragOn = on)
-                    },
-                )
             }
         }
 
@@ -225,6 +245,33 @@ internal fun RouteMatrixContent(
                     )
                     if (draft.backend == Timer98260.BLOCK_KEY) CurrentMarker()
                 }
+            }
+        }
+
+        /* Garnet/Diting cards carry no tuning fields: the service runs the
+         * fixed validated argv, so this sheet only selects the route. */
+        ditingCandidates.forEach { candidate ->
+            val variant = DitingVariant.ofRoute(candidate.name) ?: return@forEach
+            Spacer(Modifier.height(12.dp))
+            BackendCard(
+                selected = draft.backend == candidate.name,
+                onClick = { draft = draft.copy(backend = candidate.name) },
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = ditingVariantLabel(variant),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (draft.backend == candidate.name) CurrentMarker()
+                }
+                Text(
+                    text = ditingVariantSummary(variant),
+                    fontSize = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
 

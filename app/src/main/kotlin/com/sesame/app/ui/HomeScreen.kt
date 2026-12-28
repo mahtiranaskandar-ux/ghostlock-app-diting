@@ -31,8 +31,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sesame.app.R
 import com.sesame.app.data.profile.RouteCarriers
+import com.sesame.app.domain.model.DitingPhase
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.ShizukuStatus
 import com.sesame.app.ui.state.HomeActions
+import com.sesame.app.ui.state.OverlayState
 import com.sesame.app.ui.state.SessionState
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -52,6 +55,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 internal fun HomeScreen(
     state: SessionState,
+    overlay: OverlayState,
     actions: HomeActions,
     modifier: Modifier = Modifier,
 ) {
@@ -113,6 +117,13 @@ internal fun HomeScreen(
                         onClick = actions::chooseRoute,
                     )
                 }
+            }
+            /* Garnet/Diting session card: appears once a run started or is
+             * active; carries only the direct-argv command and stop actions,
+             * never tuning controls. */
+            if (state.diting.phase != DitingPhase.IDLE) {
+                Spacer(Modifier.height(12.dp))
+                DitingSessionCard(state, overlay, actions)
             }
             Spacer(Modifier.height(12.dp))
             Card(
@@ -195,12 +206,15 @@ private fun statusCopy(state: SessionState, status: SupportStatus): StatusCopy {
      * whose manager is not installed cannot run at all, and the card says
      * which link is missing instead of offering a doomed tap. */
     val routeName = state.support.selectedRoute ?: state.support.route?.takeIf { it.isNotBlank() }
+    val routeCandidate = state.support.routeCandidates.firstOrNull { it.name == routeName }
+    val routeDiting = DitingVariant.ofRoute(routeName)
     val route = when {
         module != null -> stringResource(R.string.module_chain_label)
         routeName == null -> null
-        state.support.routeCandidates.firstOrNull { it.name == routeName }?.timer == true ->
+        routeCandidate?.isTimer == true ->
             stringResource(R.string.route_choice_timer_label, routeName)
-
+        routeCandidate?.isDiting == true && routeDiting != null ->
+            ditingVariantLabel(routeDiting)
         else -> routeName
     }
     val magisk = module?.let {
@@ -368,9 +382,14 @@ private fun dispatch(action: BarAction, actions: HomeActions) {
 @Composable
 private fun routeMatrixSummary(state: SessionState): String {
     val selected = state.support.selectedRoute
-    val timer = selected != null &&
-        state.support.routeCandidates.firstOrNull { it.name == selected }?.timer == true
-    if (timer) return stringResource(R.string.route_choice_timer_label, selected)
+    val candidate = state.support.routeCandidates.firstOrNull { it.name == selected }
+    if (selected != null && candidate?.isTimer == true) {
+        return stringResource(R.string.route_choice_timer_label, selected)
+    }
+    val diting = DitingVariant.ofRoute(selected)
+    if (candidate?.isDiting == true && diting != null) {
+        return ditingVariantLabel(diting)
+    }
     val syscall = selected ?: state.support.route.orEmpty()
     val carrier = state.support.selectedCarrier
     return buildString {
@@ -386,6 +405,74 @@ private fun routeMatrixSummary(state: SessionState): String {
                     },
                 ),
             )
+        }
+    }
+}
+
+@Composable
+private fun DitingSessionCard(
+    state: SessionState,
+    overlay: OverlayState,
+    actions: HomeActions,
+) {
+    val diting = state.diting
+    val variant = diting.variant ?: DitingVariant.ofRoute(state.support.selectedRoute)
+    val busy = overlay.ditingBusy || state.run.running
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(16.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = stringResource(R.string.diting_card_title),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (variant != null) {
+                Text(
+                    text = ditingVariantLabel(variant),
+                    fontSize = 16.sp,
+                )
+            }
+            val statusText = when (diting.phase) {
+                DitingPhase.STARTING -> stringResource(R.string.diting_status_starting)
+                DitingPhase.ROOT_ACTIVE -> stringResource(R.string.diting_status_root_active)
+                DitingPhase.HANDOFF_DONE -> stringResource(R.string.diting_status_handoff_done)
+                DitingPhase.STOPPING -> stringResource(R.string.diting_status_stopping)
+                DitingPhase.NEEDS_REBOOT -> stringResource(R.string.diting_status_needs_reboot)
+                DitingPhase.FAILED -> stringResource(R.string.diting_status_failed)
+                DitingPhase.IDLE, DitingPhase.RUNNING -> diting.message
+            }
+            Text(
+                text = if (diting.message.isNotBlank() && diting.phase != DitingPhase.IDLE) {
+                    diting.message
+                } else {
+                    statusText
+                },
+                fontSize = 13.sp,
+                color = secondaryText(),
+            )
+            if (diting.rootActive) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (diting.canRunCommand) {
+                        TextButton(
+                            text = stringResource(R.string.diting_action_command),
+                            enabled = !busy,
+                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            onClick = actions::openDitingCommand,
+                        )
+                    }
+                    TextButton(
+                        text = stringResource(R.string.diting_action_stop),
+                        enabled = !busy,
+                        onClick = actions::stopDiting,
+                    )
+                }
+            }
         }
     }
 }

@@ -159,6 +159,72 @@ tasks.register<Exec>("buildTimerTool") {
     outputs.file(file("build/native/timer"))
 }
 
+/* The Diting routes (CVE-2026-99491): temporary-root server and KernelSU
+ * handoff, two standalone aarch64 executables delivered through Shizuku. */
+tasks.register<Exec>("buildDitingTools") {
+    description = "buildDitingTools"
+    workingDir(file("src"))
+    commandLine("make", "diting")
+    val ndk = resolveNdkDir()
+    environment("ANDROID_NDK_HOME", ndk)
+    environment("NDK_ROOT", ndk)
+    inputs.files(
+        fileTree("src/diting") { include("**/*.c", "**/*.h") },
+        file("src/Makefile"),
+    )
+    outputs.files(
+        file("build/native/exp"),
+        file("build/native/exp-ksu"),
+    )
+}
+
+tasks.register("verifyDitingAssets") {
+    description = "Verify the release symbol table digest and asset bans"
+    val ditingAssets = file("app/src/main/assets/diting")
+    val jniDir = file("app/src/main/jniLibs/arm64-v8a")
+    inputs.dir(ditingAssets)
+    inputs.dir(jniDir)
+    outputs.upToDateWhen { false }
+    doLast {
+        val expected = "bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80"
+        val syms = File(ditingAssets, "ko-syms-5.10.246-diting.txt")
+        check(syms.isFile) { "missing ${syms.path}" }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val actual = digest.digest(syms.readBytes()).joinToString("") { "%02x".format(it) }
+        check(actual == expected) { "Diting symbol table SHA-256 mismatch: $actual" }
+        val banned = setOf("base.apk", "libksud.so", "kernelsu.ko")
+        for (dir in listOf(ditingAssets, jniDir)) {
+            if (!dir.isDirectory) continue
+            val unexpected = dir.walkTopDown()
+                .filter { it.isFile && it.name in banned }
+                .map { it.relativeTo(rootDir).path }
+                .toList()
+            check(unexpected.isEmpty()) { "banned Diting manager payloads: $unexpected" }
+        }
+    }
+}
+
+tasks.register<Copy>("prepareDitingJniLibs") {
+    description = "prepareDitingJniLibs"
+    dependsOn("buildDitingTools")
+    dependsOn("verifyDitingAssets")
+    from("build/native/exp") { rename { "libditing.so" } }
+    from("build/native/exp-ksu") { rename { "libditing_ksu.so" } }
+    into("app/src/main/jniLibs/arm64-v8a")
+    val stripPath = File(extractNdkTools().clang)
+        .resolveSibling("llvm-strip").absolutePath
+    val packagedDir = File(rootDir, "app/src/main/jniLibs/arm64-v8a")
+    doLast {
+        for (name in listOf("libditing.so", "libditing_ksu.so")) {
+            val code = ProcessBuilder(stripPath, "--strip-all", File(packagedDir, name).absolutePath)
+                .inheritIO()
+                .start()
+                .waitFor()
+            check(code == 0) { "llvm-strip $name failed with $code" }
+        }
+    }
+}
+
 tasks.register<Copy>("prepareGhostlockJniLibs") {
     description = "prepareGhostlockJniLibs"
     dependsOn("buildGhostlockNative")

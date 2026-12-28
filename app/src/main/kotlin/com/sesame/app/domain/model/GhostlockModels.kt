@@ -2,6 +2,7 @@ package com.sesame.app.domain.model
 
 import com.sesame.app.data.OptionSuperset
 import com.sesame.app.data.profile.ModuleConfig
+import com.sesame.app.data.route.RouteEngine
 import java.util.Locale
 
 data class KernelSnapshot(
@@ -252,14 +253,140 @@ data class LockState(
  */
 data class RouteCandidate(
     val name: String,
-    /** The Shizuku-delivered timer backend rather than a native route. */
-    val timer: Boolean = false,
+    /** The engine that owns this candidate: native, timer or Diting variant. */
+    val engine: RouteEngine = RouteEngine.NATIVE,
     /**
      * The carriers this route's branch states (`native`/`compat`), primary
-     * first. Empty for the timer and for a route that declares no carrier
-     * block.
+     * first. Empty for non-native routes and for a route that declares no
+     * carrier block.
      */
     val carriers: List<String> = emptyList(),
+) {
+    /** Compatibility constructor for the old timer-boolean call sites. */
+    constructor(
+        name: String,
+        timer: Boolean,
+        carriers: List<String> = emptyList(),
+    ) : this(
+        name = name,
+        engine = if (timer) RouteEngine.TIMER else RouteEngine.NATIVE,
+        carriers = carriers,
+    )
+
+    /** Derived compatibility flag; prefer [engine] in new code. */
+    val timer: Boolean get() = engine.isTimer
+    val isNative: Boolean get() = engine.isNative
+    val isDiting: Boolean get() = engine.isDiting
+    val ditingKsuHandoff: Boolean get() = engine.ditingKsuHandoff
+}
+
+/** The two Diting routes gated by the exact release and the profile block. */
+enum class DitingVariant(val route: String, val blockFlag: String) {
+    ROOTSERVER("diting", "rootserver"),
+    KSU_HANDOFF("diting_ksu", "ksu_handoff"),
+    ;
+
+    companion object {
+        fun ofRoute(route: String?): DitingVariant? =
+            entries.firstOrNull { it.route == route }
+    }
+}
+
+/** Lifecycle phases of one Diting session (temporary root or KSU handoff). */
+enum class DitingPhase {
+    IDLE,
+    STARTING,
+    RUNNING,
+    ROOT_ACTIVE,
+    HANDOFF_DONE,
+    STOPPING,
+    FAILED,
+    NEEDS_REBOOT,
+}
+
+/**
+ * Immutable snapshot of the Diting session state. The UI holds it in
+ * [com.sesame.app.ui.state.SessionState]; the service owns the process.
+ */
+data class DitingSessionSnapshot(
+    val phase: DitingPhase = DitingPhase.IDLE,
+    val variant: DitingVariant? = null,
+    val rootActive: Boolean = false,
+    val handoffComplete: Boolean = false,
+    val canRunCommand: Boolean = false,
+    val message: String = "",
+)
+
+/** Why the Diting-specific pre-flight refused to start a run. */
+enum class DitingPreflightFailure {
+    RELEASE_MISMATCH,
+    ROUTE_NOT_DECLARED,
+    SHIZUKU_NOT_READY,
+    SHELL_ENVIRONMENT_INVALID,
+    SELINUX_NOT_ENFORCING,
+    UPTIME_TOO_LOW,
+    BOOT_ID_UNREADABLE,
+    TRACEFS_DENIED,
+    UHID_MISSING,
+    KSU_ALREADY_LOADED,
+    KSU_MANAGER_UNAVAILABLE,
+    KSU_PAYLOAD_MISSING,
+    SYMS_ASSET_INVALID,
+}
+
+/** Dynamic KSU payload selected by Diting pre-flight from the installed manager. */
+data class DitingKsuPlan(
+    val packageName: String,
+    val label: String,
+    val kmi: String,
+    val libksudSpec: String,
+    val libksudSha256: String,
+    val koSpec: String,
+    val koSha256: String,
+)
+
+/**
+ * Diting pre-flight result, kept separate from [PreflightResult] so the
+ * native/timer manager requirement is never forced onto temporary-root runs.
+ */
+sealed interface DitingPreflightResult {
+    data class Passed(
+        val variant: DitingVariant,
+        val bootId: String,
+        val shellId: String = "",
+        val shellDomain: String = "",
+        val appList: String? = null,
+        val ksuPlan: DitingKsuPlan? = null,
+    ) : DitingPreflightResult
+
+    data class Blocked(
+        val failure: DitingPreflightFailure,
+        val reasons: List<String> = emptyList(),
+    ) : DitingPreflightResult
+}
+
+/** Outcome of one Diting service run. */
+data class DitingRunResult(
+    val code: Int,
+    val runDir: String? = null,
+    val proofOk: Boolean = false,
+    val bootMismatch: Boolean = false,
+    val message: String = "",
+)
+
+/** Outcome of one rootserver command-channel round-trip. */
+data class DitingCommandResult(
+    val ok: Boolean,
+    val exitCode: Int? = null,
+    val status: String = "",
+    val output: String = "",
+    val message: String = "",
+)
+
+/** Outcome of stopping a Diting rootserver and cleaning its private run dir. */
+data class DitingStopResult(
+    val ok: Boolean,
+    val message: String = "",
 )
 
 data class ProfileConfig(
@@ -330,6 +457,10 @@ data class ProfileConfig(
      * hooks_defend guard is present and kptr_restrict is 2.
      */
     val hasKptrRestrictSymbol: Boolean = false,
+    /** Resolved profile declares the rootserver Diting variant for the exact release. */
+    val ditingRootserverAvailable: Boolean = false,
+    /** Resolved profile declares the KernelSU-handoff Diting variant for the exact release. */
+    val ditingKsuHandoffAvailable: Boolean = false,
 ) {
     companion object {
         /** The native syscall vocabulary. */

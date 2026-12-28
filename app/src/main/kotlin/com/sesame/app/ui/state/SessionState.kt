@@ -2,6 +2,7 @@ package com.sesame.app.ui.state
 
 import androidx.compose.runtime.Stable
 import com.sesame.app.data.profile.ModuleConfig
+import com.sesame.app.domain.model.DitingSessionSnapshot
 import com.sesame.app.domain.model.MeasuredKernelInfo
 import com.sesame.app.domain.model.MeasurementMergeRow
 import com.sesame.app.domain.model.ProfileLayers
@@ -26,6 +27,8 @@ data class SessionState(
     val runSettings: RunSettingsState = RunSettingsState(),
     val run: RunState = RunState(),
     val measurements: MeasurementsState = MeasurementsState(),
+    /** The Diting/Garnet session advertised by the service. */
+    val diting: DitingSessionSnapshot = DitingSessionSnapshot(),
 ) {
     /** The device identity line. */
     @Stable
@@ -68,6 +71,10 @@ data class SessionState(
         val moduleAssetVerified: Boolean = false,
         /** Installed Magisk manager package; null = the chain cannot run. */
         val moduleManager: String? = null,
+        /** The resolved profile declares Diting rootserver for this exact release. */
+        val ditingRootserverAvailable: Boolean = false,
+        /** The resolved profile declares Diting KSU handoff for this exact release. */
+        val ditingKsuHandoffAvailable: Boolean = false,
     )
 
     /** Privileged-access facts: the Shizuku switch and the chosen root manager. */

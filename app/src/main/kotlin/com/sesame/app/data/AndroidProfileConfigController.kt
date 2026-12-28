@@ -26,6 +26,7 @@ import com.sesame.app.domain.model.ProfileDiffRow
 import com.sesame.app.domain.model.ProfileFieldNode
 import com.sesame.app.domain.model.ProfileLayers
 import com.sesame.app.domain.model.RouteCandidate
+import com.sesame.app.data.route.RouteEngine
 import com.sesame.app.domain.model.socFamilyOf
 import com.sesame.app.domain.repository.NativeRunDocument
 import com.sesame.app.domain.repository.ProfileConfigController
@@ -104,7 +105,12 @@ internal class AndroidProfileConfigController(
                 layers = resolution.layers,
             )
         }
-        val candidates = viableRoutes(full)
+        val ditingBlock = if (Diting99491.releaseMatches(release)) {
+            ProfileResolver.ditingBlock(full)
+        } else {
+            null
+        }
+        val candidates = viableRoutes(release, full, ditingBlock)
         val chosen = resolveRouteChoice(release, candidates)
         val route = selectedNativeRoute(release, candidates, chosen)
         val pipelineOrder = ProfileResolver.pipelineOrder(full)
@@ -155,12 +161,14 @@ internal class AndroidProfileConfigController(
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
             hasKptrRestrictSymbol = ProfileResolver.hasKptrRestrictSymbol(full),
+            ditingRootserverAvailable = ditingBlock?.rootserver == true,
+            ditingKsuHandoffAvailable = ditingBlock?.ksuHandoff == true,
         )
     }
 
     override fun selectRoute(release: String, route: String): Boolean {
         val full = resolve(release).profile ?: return false
-        val viable = viableRoutes(full).map { it.name }
+        val viable = viableRoutes(release, full).map { it.name }
         return if (route in viable) {
             preferences.edit {
                 putString(routeChoiceKey(release), route)
@@ -222,7 +230,7 @@ internal class AndroidProfileConfigController(
      */
     override fun lockState(release: String): LockState? {
         val full = resolve(release).profile ?: return null
-        val candidates = viableRoutes(full)
+        val candidates = viableRoutes(release, full)
         val route = selectedNativeRoute(release, candidates, resolveRouteChoice(release, candidates))
         val anchorPresent = ProfileResolver.anchorOf(full)?.first != null
         val scratchPresent = ProfileResolver.anchorScratchOf(full) != null
@@ -337,13 +345,13 @@ internal class AndroidProfileConfigController(
         chosen: String?,
     ): String? {
         val storedNative = preferences.getString(nativeRouteChoiceKey(release), null)
-            ?.takeIf { name -> candidates.any { !it.timer && it.name == name } }
+            ?.takeIf { name -> candidates.any { it.isNative && it.name == name } }
         if (storedNative == null && preferences.contains(nativeRouteChoiceKey(release))) {
             preferences.edit { remove(nativeRouteChoiceKey(release)) }
         }
         return chosen?.takeIf { it in ProfileConfig.Routes }
             ?: storedNative
-            ?: candidates.firstOrNull { !it.timer }?.name
+            ?: candidates.firstOrNull { it.isNative }?.name
     }
 
     /**
@@ -352,7 +360,12 @@ internal class AndroidProfileConfigController(
      * the shared kernel facts supply the fake group. The picker displays them
      * alphabetically; the first is the default.
      */
-    private fun viableRoutes(full: ValueMap): List<RouteCandidate> {
+    private fun viableRoutes(
+        release: String,
+        full: ValueMap,
+        ditingBlock: ProfileResolver.DitingBlock? =
+            if (Diting99491.releaseMatches(release)) ProfileResolver.ditingBlock(full) else null,
+    ): List<RouteCandidate> {
         val order = ProfileResolver.pipelineOrder(full)
         val native = if (!ProfileResolver.requiresW1(order)) {
             /* A profile that selects no native chain (timer-only) must not
@@ -360,15 +373,28 @@ internal class AndroidProfileConfigController(
             emptyList()
         } else {
             ProfileResolver.syscallsOf(full).map { (name, carriers) ->
-                RouteCandidate(name, timer = false, carriers = carriers)
+                RouteCandidate(name, RouteEngine.NATIVE, carriers = carriers)
             }
         }
         val timer = if (timerViable(full)) {
-            listOf(RouteCandidate(Timer98260.BLOCK_KEY, timer = true))
+            listOf(RouteCandidate(Timer98260.BLOCK_KEY, RouteEngine.TIMER))
         } else {
             emptyList()
         }
-        return (native + timer).sortedBy { it.name }
+        /* Diting candidates are appended after the native/timer set, so they
+         * can never displace the existing default; they are gated on the exact
+         * release as well as the profile's fail-closed block. */
+        val base = (native + timer).sortedBy { it.name }
+        if (ditingBlock == null) return base
+        val diting = buildList {
+            if (ditingBlock.rootserver) {
+                add(RouteCandidate(Diting99491.ROUTE_ROOTSERVER, RouteEngine.DITING_ROOTSERVER))
+            }
+            if (ditingBlock.ksuHandoff) {
+                add(RouteCandidate(Diting99491.ROUTE_KSU_HANDOFF, RouteEngine.DITING_KSU))
+            }
+        }
+        return base + diting
     }
 
     private fun timerViable(full: ValueMap): Boolean =

@@ -11,15 +11,26 @@ import com.sesame.app.BuildConfig
 import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CarrierSelectionProtocol
 import com.sesame.app.data.CrashEvidenceStore
+import com.sesame.app.data.Diting99491
+import com.sesame.app.data.DitingHandoff
+import com.sesame.app.data.DitingRunContract
+import com.sesame.app.data.DitingShellFacts
+import com.sesame.app.data.DitingStatusLine
 import com.sesame.app.data.DropboxKmsg
 import com.sesame.app.data.HandoffWire
 import com.sesame.app.data.KsudPayload
 import com.sesame.app.data.MagiskStage
 import com.sesame.app.data.GuardHelperAssets
 import com.sesame.app.data.SgpatchAssets
+import com.sesame.app.domain.model.DitingCommandResult
+import com.sesame.app.domain.model.DitingRunResult
+import com.sesame.app.domain.model.DitingStopResult
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.RootManager
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
@@ -33,6 +44,20 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     private val stdinLock = Any()
     @Volatile
     private var activeStdin: OutputStream? = null
+
+    private val ditingLock = Any()
+    @Volatile
+    private var ditingSession: DitingSession? = null
+    @Volatile
+    private var activeDitingDir: File? = null
+
+    private class DitingSession(
+        val variant: DitingVariant,
+        val runDir: File,
+        val bootId: String,
+        val rootserverPid: Int?,
+        val startedAtMs: Long,
+    )
 
     private companion object {
         const val StatusMarker = "\u001eGLK_STATUS"
@@ -51,6 +76,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
          * bounds a wedged run, it never bounds a legitimate park (the park
          * has already produced its marker by then). */
         const val TIMER_TIMEOUT_MS = 10L * 60 * 1000
+        const val MAX_DITING_BINARY_BYTES = 64L * 1024 * 1024
+        const val MAX_DITING_LOG_READ_BYTES = 128 * 1024
+        const val DITING_COMMAND_TIMEOUT_MS = 10L * 1000
+        const val DITING_SU_TIMEOUT_MS = 15L * 1000
     }
 
     /**
@@ -160,6 +189,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     ) {
         if (!running.compareAndSet(false, true)) {
             callback.onLog("<s> error: another GhostLock process is already running")
+            callback.onComplete(1)
+            return
+        }
+        if (ditingSession != null) {
+            running.set(false)
+            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
             callback.onComplete(1)
             return
         }
@@ -419,6 +454,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     ) {
         if (!running.compareAndSet(false, true)) {
             callback.onLog("<s> error: another GhostLock process is already running")
+            callback.onComplete(1)
+            return
+        }
+        if (ditingSession != null) {
+            running.set(false)
+            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
             callback.onComplete(1)
             return
         }
@@ -998,7 +1039,805 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }, "gl-bugreport").start()
     }
 
+    /* ---- Diting/Garnet CVE-2026-99491 boundary ------------------------- */
+
+    override fun readDitingFacts(): Array<String> {
+        val context = runCatching {
+            readSmall("/proc/self/attr/current", 256).trim()
+        }.getOrDefault("")
+        val enforcing = runCatching {
+            when (readSmall("/sys/fs/selinux/enforce", 16).trim()) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
+        }.getOrNull()
+        val uptime = runCatching {
+            readSmall("/proc/uptime", 128).trim().substringBefore(' ').toDoubleOrNull()?.toLong()
+        }.getOrNull()?.takeIf { it >= 0 }
+        val bootId = runCatching {
+            readSmall("/proc/sys/kernel/random/boot_id", 256).trim()
+        }.getOrDefault("").take(DitingRunContract.BOOT_ID_MAX_BYTES)
+        val trace = (runCatching { probeTracefs() }.getOrNull() ?: "probe failed")
+        val uhid = runCatching {
+            val st = Os.stat("/dev/uhid")
+            (st.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFCHR
+        }.getOrDefault(false)
+        var ksuLoaded: Boolean? = null
+        var ksuDetail = ""
+        val modules = runCatching { readSmall("/proc/modules", 256 * 1024) }.getOrNull()
+        if (modules != null) {
+            val live = modules.lineSequence().any { it.startsWith("kernelsu ") }
+            ksuLoaded = live
+            ksuDetail = if (live) "kernelsu module present" else "kernelsu module absent"
+        } else if (File("/sys/module/kernelsu").exists()) {
+            ksuLoaded = true
+            ksuDetail = "/sys/module/kernelsu present"
+        } else {
+            ksuDetail = "cannot read /proc/modules"
+        }
+        val facts = DitingShellFacts(
+            uid = Process.myUid(),
+            context = context,
+            enforcing = enforcing,
+            uptimeSeconds = uptime,
+            bootId = bootId,
+            tracefsOk = trace == "ok",
+            tracefsDetail = trace,
+            uhidPresent = uhid,
+            ksuLoaded = ksuLoaded,
+            ksuDetail = ksuDetail,
+        )
+        return DitingShellFacts.encode(facts)
+    }
+
+    override fun startDiting(
+        variant: String,
+        bootId: String,
+        ksuPlan: Array<String>,
+        callback: IGhostlockCallback,
+    ) {
+        val selected = DitingVariant.ofRoute(variant)
+        if (selected == null) {
+            callback.onLog("<s> error: unknown Diting variant: $variant")
+            callback.onComplete(1)
+            return
+        }
+        if (!running.compareAndSet(false, true)) {
+            callback.onLog("<s> error: another GhostLock process is already running")
+            callback.onComplete(1)
+            return
+        }
+        if (ditingSession != null) {
+            running.set(false)
+            callback.onLog("<s> error: a Diting rootserver session is active; stop it first")
+            callback.onComplete(1)
+            return
+        }
+        val plan = ksuPlan.toList()
+        Thread({
+            val result = runCatching {
+                runDitingBlocking(selected, bootId, plan, callback)
+            }.getOrElse { error ->
+                runCatching { callback.onLog("<s> error: ${error.message}") }
+                DitingRunResult(code = 1, message = error.message ?: "Diting run failed")
+            }
+            runCatching { callback.onLog(DitingRunContract.encodeRunResult(result)) }
+            running.set(false)
+            runCatching { callback.onComplete(result.code) }
+        }, "ghostlock-shizuku-diting").start()
+    }
+
+    override fun ditingCommand(command: String): String {
+        val result = try {
+            execDitingCommand(command)
+        } catch (error: Throwable) {
+            DitingCommandResult(false, null, "", "", error.message ?: "command failed")
+        }
+        return DitingRunContract.encodeCommandResult(result)
+    }
+
+    override fun stopDiting(): String {
+        val result = try {
+            stopDitingInternal(quiet = false)
+        } catch (error: Throwable) {
+            DitingStopResult(false, error.message ?: "stop failed")
+        }
+        return DitingRunContract.encodeStopResult(result)
+    }
+
+    private fun emitLog(callback: IGhostlockCallback, line: String) {
+        if (line.isEmpty()) return
+        synchronized(callback) { runCatching { callback.onLog(line) } }
+    }
+
+    private fun readSmall(path: String, maxBytes: Int): String {
+        val fd = Os.open(path, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC, 0)
+        try {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(minOf(4096, maxBytes.coerceAtLeast(1)))
+            var total = 0
+            while (total < maxBytes) {
+                val n = Os.read(fd, buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+            return out.toString("UTF-8")
+        } finally {
+            runCatching { Os.close(fd) }
+        }
+    }
+
+    private fun readBoundedStream(input: InputStream, maxBytes: Long): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun currentBootId(): String? = runCatching {
+        readSmall("/proc/sys/kernel/random/boot_id", 256).trim()
+    }.getOrNull()?.takeIf { it.isNotEmpty() && it.length <= DitingRunContract.BOOT_ID_MAX_BYTES }
+
+    private fun cleanupStaleDitingDirs(callback: IGhostlockCallback? = null): Int {
+        val active = activeDitingDir?.path
+        val parent = File("/data/local/tmp")
+        val entries = parent.listFiles() ?: return 0
+        var removed = 0
+        val candidates = entries
+            .filter { it.isDirectory && DitingRunContract.isOwnedRunDirName(it.name) }
+            .sortedBy { it.name }
+            .take(DitingRunContract.MAX_STALE_DIRS)
+        for (dir in candidates) {
+            if (active != null && dir.path == active) continue
+            if (!DitingServiceFs.hasOwnedMarker(dir, DitingRunContract.MARKER_HEADER)) continue
+            if (DitingServiceFs.removeOwnedRunDir(dir, DitingRunContract.MARKER_HEADER)) {
+                removed++
+                if (callback != null) emitLog(callback, "<s> diting: cleaned stale ${dir.name}")
+            }
+        }
+        return removed
+    }
+
+    private fun rollbackRunDir(dir: File) {
+        if (DitingServiceFs.hasOwnedMarker(dir, DitingRunContract.MARKER_HEADER)) {
+            DitingServiceFs.removeOwnedRunDir(dir, DitingRunContract.MARKER_HEADER)
+            return
+        }
+        val st = DitingServiceFs.lstatOrNull(dir.path) ?: return
+        if (DitingServiceFs.isDir(st) && st.st_uid == Process.myUid()) {
+            val entries = dir.listFiles()
+            if (entries != null && entries.isEmpty()) runCatching { dir.delete() }
+        }
+    }
+
+    private fun createDitingRunDir(
+        variant: DitingVariant,
+        bootId: String,
+        callback: IGhostlockCallback,
+    ): Pair<File, String>? {
+        val base = File("/data/local/tmp")
+        for (attempt in 0 until 16) {
+            val nonce = DitingRunContract.newNonce()
+            if (!DitingRunContract.isOwnedRunDirName(DitingRunContract.runDirName(nonce))) continue
+            val dir = DitingRunContract.runDir(nonce, base)
+            if (!DitingServiceFs.createDirExact(dir, Diting99491.MODE_DIR)) continue
+            activeDitingDir = dir
+            var ok = true
+            for (name in DitingRunContract.precreateFiles()) {
+                val path = File(dir, name).path
+                val bytes = if (name == Diting99491.RUN_MARKER) {
+                    DitingRunContract.markerText(variant, bootId, nonce).toByteArray(Charsets.UTF_8)
+                } else {
+                    ByteArray(0)
+                }
+                if (!DitingServiceFs.createExclusive(path, DitingRunContract.expectedMode(name), bytes)) {
+                    ok = false
+                    break
+                }
+            }
+            if (ok) return dir to nonce
+            rollbackRunDir(dir)
+            activeDitingDir = null
+        }
+        callback.onLog("<s> error: could not create a private Diting run directory")
+        return null
+    }
+
+    private fun stageDitingBinary(
+        variant: DitingVariant,
+        runDir: File,
+        callback: IGhostlockCallback,
+    ): File? {
+        val name = if (variant == DitingVariant.KSU_HANDOFF) {
+            Diting99491.BIN_KSU
+        } else {
+            Diting99491.BIN_ROOTSERVER
+        }
+        val source = File(context.applicationInfo.nativeLibraryDir, name)
+        if (!source.isFile) {
+            callback.onLog("<s> error: missing Diting binary ${source.absolutePath}")
+            return null
+        }
+        val length = source.length()
+        if (length <= 0L || length > MAX_DITING_BINARY_BYTES) {
+            callback.onLog("<s> error: invalid Diting binary size for $name")
+            return null
+        }
+        val bytes = runCatching {
+            source.inputStream().use { readBoundedStream(it, MAX_DITING_BINARY_BYTES) }
+        }.getOrNull()
+        if (bytes == null || bytes.isEmpty() || !Diting99491.isElfAarch64(bytes)) {
+            callback.onLog("<s> error: Diting binary $name is not a valid arm64 ELF")
+            return null
+        }
+        val dest = File(runDir, name)
+        if (!DitingServiceFs.createExclusive(dest.path, Diting99491.MODE_BINARY, bytes)) {
+            callback.onLog("<s> error: cannot stage Diting binary in run directory")
+            return null
+        }
+        return dest
+    }
+
+    private fun readAssetBounded(asset: String, maxBytes: Int): ByteArray? = runCatching {
+        context.assets.open(asset).use { readBoundedStream(it, maxBytes.toLong()) }
+    }.getOrNull()
+
+    private fun stageDitingKsuInputs(
+        runDir: File,
+        plan: List<String>,
+        callback: IGhostlockCallback,
+    ): Boolean {
+        if (plan.size != 4) {
+            callback.onLog("<s> error: KSU handoff plan is malformed")
+            return false
+        }
+        val (libSpec, libSha, koSpec, koSha) = plan
+        val shaShape = Regex("[0-9a-f]{64}")
+        if (!shaShape.matches(libSha) || !shaShape.matches(koSha)) {
+            callback.onLog("<s> error: KSU payload digest is malformed")
+            return false
+        }
+        val libParsed = Diting99491.parseApkMemberSpec(libSpec)
+        val koParsed = Diting99491.parseApkMemberSpec(koSpec)
+        if (libParsed == null || libParsed.second != DitingHandoff.LIBKSUD_MEMBER) {
+            callback.onLog("<s> error: KSU libksud asset spec is invalid")
+            return false
+        }
+        if (koParsed == null || !Diting99491.isValidKsuModuleMember(koParsed.second)) {
+            callback.onLog("<s> error: KSU module asset spec is invalid")
+            return false
+        }
+        val libBytes = Diting99491.readApkMember(
+            libSpec, Diting99491.MAX_LIBKSUD_BYTES, requireElf = true,
+        )
+        if (libBytes == null || !Diting99491.sha256Matches(libBytes, libSha)) {
+            callback.onLog("<s> error: KSU libksud failed validation")
+            return false
+        }
+        val koBytes = Diting99491.readApkMember(
+            koSpec, Diting99491.MAX_KO_BYTES, requireElf = true,
+        )
+        if (koBytes == null || !Diting99491.sha256Matches(koBytes, koSha)) {
+            callback.onLog("<s> error: KSU module failed validation")
+            return false
+        }
+        val symsBytes = readAssetBounded(Diting99491.SYMS_ASSET, Diting99491.MAX_SYMS_BYTES)
+        if (symsBytes == null || symsBytes.isEmpty() ||
+            !Diting99491.sha256Matches(symsBytes, Diting99491.SYMS_SHA256)
+        ) {
+            callback.onLog("<s> error: bundled Diting symbol asset failed SHA-256 validation")
+            return false
+        }
+        if (!Diting99491.isValidPackageName(context.packageName)) {
+            callback.onLog("<s> error: package name is not valid for the KSU handoff")
+            return false
+        }
+        if (!DitingServiceFs.createExclusive(
+                File(runDir, Diting99491.FILE_LIBKSUD).path,
+                Diting99491.MODE_INPUT,
+                libBytes,
+            ) ||
+            !DitingServiceFs.createExclusive(
+                File(runDir, Diting99491.FILE_KO).path,
+                Diting99491.MODE_INPUT,
+                koBytes,
+            ) ||
+            !DitingServiceFs.createExclusive(
+                File(runDir, Diting99491.FILE_SYMS).path,
+                Diting99491.MODE_INPUT,
+                symsBytes,
+            )
+        ) {
+            callback.onLog("<s> error: cannot stage KSU inputs in the run directory")
+            return false
+        }
+        return true
+    }
+
+    private fun readDitingFile(runDir: File, name: String): String? =
+        DitingServiceFs.readText(
+            File(runDir, name).path,
+            MAX_DITING_LOG_READ_BYTES,
+            expectedMode = DitingRunContract.expectedMode(name),
+            allowTruncated = true,
+        )
+
+    private fun deleteOwnedFile(file: File): Boolean {
+        val st = DitingServiceFs.lstatOrNull(file.path) ?: return true
+        if (!DitingServiceFs.isRegular(st) || st.st_uid != Process.myUid()) return false
+        runCatching { file.delete() }
+        return DitingServiceFs.lstatOrNull(file.path) == null
+    }
+
+    private fun sendDitingQuit(runDir: File): Boolean {
+        val line = DitingRunContract.commandLine("quit") ?: return false
+        return DitingServiceFs.rewriteExact(
+            File(runDir, Diting99491.FILE_CMD).path,
+            Diting99491.MODE_CHANNEL,
+            line.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private fun rootserverExited(session: DitingSession): Boolean {
+        val sh = readDitingFile(session.runDir, Diting99491.FILE_SH_OUT)
+        if (sh != null && DitingRunContract.parseRootserverExit(sh)) return true
+        val pid = session.rootserverPid ?: return false
+        return !File("/proc/$pid").exists()
+    }
+
+    private fun stopSessionInternal(session: DitingSession): DitingStopResult {
+        val alreadyExited = rootserverExited(session)
+        val quitSent = if (alreadyExited) false else sendDitingQuit(session.runDir)
+        var exited = alreadyExited
+        if (!alreadyExited) {
+            val deadline = System.currentTimeMillis() + DitingRunContract.STOP_WAIT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (rootserverExited(session)) {
+                    exited = true
+                    break
+                }
+                Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+            }
+        }
+        val removed = DitingServiceFs.removeOwnedRunDir(
+            session.runDir,
+            DitingRunContract.MARKER_HEADER,
+        )
+        if (activeDitingDir?.path == session.runDir.path) activeDitingDir = null
+        val note = buildString {
+            append(if (removed) "run directory removed" else "run directory cleanup failed")
+            if (!alreadyExited) append(if (exited) "; rootserver exited" else "; rootserver exit not observed")
+            if (!alreadyExited && !quitSent) append("; quit write failed")
+        }
+        /* Success requires both: the temp directory is gone and no
+         * uid-0 rootserver remains serving the command channel. An
+         * unobserved exit is reported as a failure (the C-side TTL still
+         * bounds a stuck rootserver after its channel files are removed). */
+        return DitingStopResult(ok = removed && exited, message = note)
+    }
+
+    private fun stopDitingInternal(quiet: Boolean): DitingStopResult {
+        if (ditingSession == null && running.get() && activeDitingDir != null) {
+            return DitingStopResult(false, "Diting run is in progress")
+        }
+        val session = synchronized(ditingLock) {
+            val current = ditingSession
+            ditingSession = null
+            current
+        }
+        if (session == null) {
+            val cleaned = cleanupStaleDitingDirs()
+            return DitingStopResult(
+                ok = true,
+                message = if (cleaned > 0) "cleaned $cleaned stale Diting run directory(s)" else "no active Diting session",
+            )
+        }
+        val result = stopSessionInternal(session)
+        if (!quiet) return result
+        return result
+    }
+
+    private fun execDitingCommand(command: String): DitingCommandResult {
+        val session = synchronized(ditingLock) { ditingSession }
+            ?: return DitingCommandResult(false, null, "", "", "no active Diting rootserver session")
+        if (session.variant != DitingVariant.ROOTSERVER) {
+            return DitingCommandResult(false, null, "", "", "command channel is only available for the Diting rootserver")
+        }
+        val line = DitingRunContract.commandLine(command)
+            ?: return DitingCommandResult(false, null, "", "", "invalid command")
+        if (line.trim() == "quit") {
+            return DitingCommandResult(false, null, "", "", "use stop to end the Diting rootserver")
+        }
+        val boot = currentBootId()
+        if (boot != session.bootId) {
+            synchronized(ditingLock) {
+                if (ditingSession === session) ditingSession = null
+            }
+            stopSessionInternal(session)
+            return DitingCommandResult(false, null, "", "", "boot_id changed; rootserver session ended")
+        }
+        val elapsed = System.currentTimeMillis() - session.startedAtMs
+        if (elapsed > (Diting99491.ROOTSERVER_TTL_SECONDS + 5L) * 1000L) {
+            synchronized(ditingLock) {
+                if (ditingSession === session) ditingSession = null
+            }
+            stopSessionInternal(session)
+            return DitingCommandResult(false, null, "", "", "rootserver TTL elapsed; session ended")
+        }
+        val statusPath = File(session.runDir, Diting99491.FILE_CMD_STATUS)
+        val cmdPath = File(session.runDir, Diting99491.FILE_CMD)
+        if (!DitingServiceFs.rewriteExact(statusPath.path, Diting99491.MODE_CHANNEL, ByteArray(0))) {
+            return DitingCommandResult(false, null, "", "", "cannot clear cmd.status")
+        }
+        if (!DitingServiceFs.rewriteExact(
+                cmdPath.path,
+                Diting99491.MODE_CHANNEL,
+                line.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            return DitingCommandResult(false, null, "", "", "cannot write cmd")
+        }
+        val deadline = System.currentTimeMillis() + DITING_COMMAND_TIMEOUT_MS
+        var status: DitingStatusLine? = null
+        var rawStatus = ""
+        while (System.currentTimeMillis() < deadline) {
+            val text = DitingServiceFs.readText(
+                statusPath.path,
+                256,
+                expectedMode = Diting99491.MODE_CHANNEL,
+            )
+            if (!text.isNullOrBlank()) {
+                rawStatus = text.trim()
+                status = DitingRunContract.parseStatus(rawStatus)
+                if (status != null) break
+            }
+            Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+        }
+        if (status == null) {
+            val alive = rootserverExited(session)
+            return DitingCommandResult(
+                false,
+                null,
+                rawStatus,
+                "",
+                if (alive) "rootserver exited before replying" else "command timed out",
+            )
+        }
+        val outputBytes = DitingServiceFs.readBounded(
+            File(session.runDir, Diting99491.FILE_CMD_OUT).path,
+            Diting99491.MAX_OUTPUT_BYTES,
+            expectedMode = Diting99491.MODE_CHANNEL,
+            allowTruncated = true,
+        )
+        val output = DitingRunContract.truncateOutput(
+            outputBytes?.toString(Charsets.UTF_8).orEmpty(),
+        )
+        val message = when {
+            !status.completed -> "rootserver waitpid failed (errno=${status.errno ?: "?"})"
+            status.ok -> ""
+            else -> "command exited ${status.exitCode}"
+        }
+        return DitingCommandResult(
+            ok = status.ok,
+            exitCode = status.exitCode,
+            status = rawStatus,
+            output = output,
+            message = message,
+        )
+    }
+
+    private fun runCaptureDirect(
+        argv: List<String>,
+        timeoutMs: Long,
+        environment: Map<String, String>,
+    ): Pair<Int, String> {
+        val pb = ProcessBuilder(argv)
+        pb.redirectErrorStream(true)
+        pb.environment().apply {
+            clear()
+            putAll(environment)
+        }
+        val process = pb.start()
+        val out = ByteArrayOutputStream()
+        val reader = Thread({
+            runCatching {
+                process.inputStream.use { input ->
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (total < Diting99491.MAX_OUTPUT_BYTES) {
+                        val n = input.read(buf, 0, minOf(buf.size, Diting99491.MAX_OUTPUT_BYTES - total))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                }
+            }
+        }, "ghostlock-diting-capture").apply {
+            isDaemon = true
+            start()
+        }
+        val exited = runCatching { process.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!exited) runCatching { process.destroyForcibly() }
+        runCatching { reader.join(1000) }
+        val text = synchronized(out) { out.toString("UTF-8") }
+        val code = if (exited) runCatching { process.exitValue() }.getOrDefault(-1) else -1
+        return code to DitingRunContract.truncateOutput(text)
+    }
+
+    private fun cleanupUncommittedRunDir(variant: DitingVariant, runDir: File) {
+        val sh = readDitingFile(runDir, Diting99491.FILE_SH_OUT).orEmpty()
+        if (DitingRunContract.parseRootserverProof(sh) &&
+            !DitingRunContract.parseRootserverExit(sh)
+        ) {
+            val pid = DitingRunContract.parseRootserverPid(sh)
+            stopSessionInternal(
+                DitingSession(variant, runDir, "", pid, System.currentTimeMillis()),
+            )
+        } else {
+            DitingServiceFs.removeOwnedRunDir(runDir, DitingRunContract.MARKER_HEADER)
+        }
+        if (activeDitingDir?.path == runDir.path) activeDitingDir = null
+    }
+
+    private fun runDitingBlocking(
+        variant: DitingVariant,
+        bootId: String,
+        ksuPlan: List<String>,
+        callback: IGhostlockCallback,
+    ): DitingRunResult {
+        var launched = false
+        fun fail(message: String, bootMismatch: Boolean = false, proofOk: Boolean = false): DitingRunResult {
+            emitLog(callback, "<s> error: $message")
+            return DitingRunResult(
+                code = if (launched) 1 else DitingRunContract.NOT_STARTED,
+                runDir = activeDitingDir?.path,
+                proofOk = proofOk,
+                bootMismatch = bootMismatch,
+                message = message,
+            )
+        }
+        if (Process.myUid() != Process.SHELL_UID) {
+            return fail("Shizuku UserService uid=${Process.myUid()}, expected ${Process.SHELL_UID}")
+        }
+        val statusText = runCatching { File("/proc/self/status").readText() }.getOrDefault("")
+        if (!Regex("(?m)^Seccomp:\\s*0$").containsMatchIn(statusText)) {
+            return fail("Shizuku UserService is still seccomp-filtered")
+        }
+        if (!Regex("[A-Za-z0-9-]{1,128}").matches(bootId)) {
+            return fail("invalid boot_id")
+        }
+        if (variant == DitingVariant.KSU_HANDOFF && ksuPlan.size != 4) {
+            return fail("KSU handoff plan is malformed")
+        }
+        val bootBefore = currentBootId()
+        if (bootBefore != bootId) {
+            return fail("boot_id mismatch before launch", bootMismatch = true)
+        }
+        cleanupStaleDitingDirs(callback)
+        val (runDir, nonce) = createDitingRunDir(variant, bootId, callback)
+            ?: return fail("could not create private run directory")
+        var binary: File? = null
+        var staged = false
+        try {
+            binary = stageDitingBinary(variant, runDir, callback) ?: return fail("cannot stage Diting binary")
+            if (variant == DitingVariant.KSU_HANDOFF) {
+                if (!stageDitingKsuInputs(runDir, ksuPlan, callback)) {
+                    return fail("cannot stage KSU handoff inputs")
+                }
+            }
+            val fixedArgs = Diting99491.fixedArgv(variant, runDir.path)
+            if (fixedArgs.contains("\n") || fixedArgs.contains("\r")) {
+                return fail("fixed argv contains a newline")
+            }
+            val argv = listOf(binary.absolutePath) + fixedArgs
+            if (!Diting99491.validatesFixedArgv(variant, runDir.path, fixedArgs)) {
+                return fail("fixed argv validation failed")
+            }
+            emitLog(callback, "<s> Shizuku ready: uid=${Process.myUid()} Seccomp=0")
+            emitLog(
+                callback,
+                "<s> diting ${variant.route}: ${binary.absolutePath} dir=${runDir.path} nonce=$nonce",
+            )
+            val parentLog = File(runDir, Diting99491.FILE_PARENT_LOG)
+            val pb = ProcessBuilder(argv)
+            pb.directory(runDir)
+            pb.redirectErrorStream(true)
+            pb.redirectOutput(parentLog)
+            pb.environment().apply {
+                clear()
+                putAll(Diting99491.fixedEnvironment(variant, runDir.path, context.packageName))
+            }
+            emitLog(callback, "<b> starting ${variant.route}: ${argv.joinToString(" ")}")
+            val process = try {
+                pb.start()
+            } catch (error: Throwable) {
+                return fail("cannot start Diting binary: ${error.message}")
+            }
+            launched = true
+            val timeout = if (variant == DitingVariant.KSU_HANDOFF) {
+                DitingRunContract.KSU_PARENT_TIMEOUT_MS
+            } else {
+                DitingRunContract.NO_KSU_PARENT_TIMEOUT_MS
+            }
+            val exited = runCatching { process.waitFor(timeout, TimeUnit.MILLISECONDS) }
+                .getOrDefault(false)
+            if (!exited) {
+                runCatching { process.destroyForcibly() }
+                runCatching { process.waitFor(2000, TimeUnit.MILLISECONDS) }
+            }
+            val parentLogText = DitingServiceFs.readText(
+                parentLog.path,
+                MAX_DITING_LOG_READ_BYTES,
+                expectedMode = Diting99491.MODE_LOG,
+                allowTruncated = true,
+            ).orEmpty()
+            for (line in parentLogText.lineSequence()) {
+                if (line.isNotBlank()) emitLog(callback, line)
+            }
+            if (!exited) {
+                cleanupUncommittedRunDir(variant, runDir)
+                return fail("Diting parent timed out after ${timeout / 1000}s")
+            }
+            val exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
+            if (exitCode != 0) {
+                cleanupUncommittedRunDir(variant, runDir)
+                return fail("Diting parent exited code=$exitCode")
+            }
+            val bootAfter = currentBootId()
+            if (bootAfter != bootId) {
+                cleanupUncommittedRunDir(variant, runDir)
+                return fail("boot_id changed during Diting run", bootMismatch = true)
+            }
+            val childOut = readDitingFile(runDir, Diting99491.FILE_CHILD_OUT).orEmpty()
+            val shOut = readDitingFile(runDir, Diting99491.FILE_SH_OUT).orEmpty()
+            val ksuOut = readDitingFile(runDir, Diting99491.FILE_KSU_OUT).orEmpty()
+            emitLog(callback, "<b> Diting child proof uid: ${DitingRunContract.parseChildProof(childOut)}")
+            emitLog(callback, "<b> Diting rootserver proof: ${DitingRunContract.parseRootserverProof(shOut)}")
+            val childOk = DitingRunContract.parseChildProof(childOut)
+            val rootProof = DitingRunContract.parseRootserverProof(shOut)
+            if (!childOk || !rootProof) {
+                cleanupUncommittedRunDir(variant, runDir)
+                return fail("Diting final-stage proof is missing or invalid")
+            }
+            val pid = DitingRunContract.parseRootserverPid(shOut)
+            val startedAt = System.currentTimeMillis()
+            val session = DitingSession(variant, runDir, bootId, pid, startedAt)
+            if (variant == DitingVariant.KSU_HANDOFF) {
+                if (!DitingRunContract.parseKsuDone(ksuOut)) {
+                    stopSessionInternal(session)
+                    activeDitingDir = null
+                    return fail("KSU handoff did not report KSU_DONE rc=0")
+                }
+                val proof = runCaptureDirect(
+                    listOf("/data/adb/ksu/bin/su", "-c", "id"),
+                    DITING_SU_TIMEOUT_MS,
+                    Diting99491.fixedEnvironment(variant, runDir.path, context.packageName),
+                )
+                emitLog(callback, "<b> su -c id -> code=${proof.first}")
+                for (line in proof.second.lineSequence()) {
+                    if (line.isNotBlank()) emitLog(callback, line)
+                }
+                if (proof.first != 0 || !DitingRunContract.parseUidZero(proof.second)) {
+                    stopSessionInternal(session)
+                    activeDitingDir = null
+                    return fail("KSU su -c id did not establish uid 0")
+                }
+                val stopped = stopSessionInternal(session)
+                activeDitingDir = null
+                if (!stopped.ok) {
+                    return DitingRunResult(
+                        code = 1,
+                        runDir = runDir.path,
+                        proofOk = true,
+                        message = "KSU handoff succeeded but ${stopped.message}",
+                    )
+                }
+                emitLog(callback, "<b> KSU handoff complete; /data/adb retained")
+                return DitingRunResult(
+                    code = 0,
+                    runDir = runDir.path,
+                    proofOk = true,
+                    message = "KernelSU handoff verified: su -c id uid=0; temp files cleaned",
+                )
+            }
+            val idResult = execDitingCommandForDir(runDir, "id")
+            emitLog(callback, "<b> rootserver id -> ok=${idResult.ok} exit=${idResult.exitCode}")
+            for (line in idResult.output.lineSequence()) {
+                if (line.isNotBlank()) emitLog(callback, line)
+            }
+            if (!idResult.ok || !DitingRunContract.parseUidZero(idResult.output)) {
+                stopSessionInternal(session)
+                activeDitingDir = null
+                return fail("rootserver id did not prove uid 0")
+            }
+            /* The running rootserver no longer needs its staged executable. */
+            if (!deleteOwnedFile(binary)) {
+                emitLog(callback, "<s> warning: could not remove staged Diting binary")
+            }
+            staged = true
+            synchronized(ditingLock) { ditingSession = session }
+            emitLog(callback, "<b> rootserver active; uid=0 verified via command channel")
+            return DitingRunResult(
+                code = 0,
+                runDir = runDir.path,
+                proofOk = true,
+                message = "rootserver active; uid=0 verified via id",
+            )
+        } finally {
+            if (!staged && synchronized(ditingLock) { ditingSession == null } &&
+                activeDitingDir?.path == runDir.path
+            ) {
+                /* Any failure path that has not handed the directory to an
+                 * active session cleans it deterministically. */
+                cleanupUncommittedRunDir(variant, runDir)
+            }
+        }
+    }
+
+    private fun execDitingCommandForDir(runDir: File, command: String): DitingCommandResult {
+        val line = DitingRunContract.commandLine(command)
+            ?: return DitingCommandResult(false, null, "", "", "invalid command")
+        val statusPath = File(runDir, Diting99491.FILE_CMD_STATUS)
+        val cmdPath = File(runDir, Diting99491.FILE_CMD)
+        if (!DitingServiceFs.rewriteExact(statusPath.path, Diting99491.MODE_CHANNEL, ByteArray(0))) {
+            return DitingCommandResult(false, null, "", "", "cannot clear cmd.status")
+        }
+        if (!DitingServiceFs.rewriteExact(
+                cmdPath.path,
+                Diting99491.MODE_CHANNEL,
+                line.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            return DitingCommandResult(false, null, "", "", "cannot write cmd")
+        }
+        val deadline = System.currentTimeMillis() + DITING_COMMAND_TIMEOUT_MS
+        var status: DitingStatusLine? = null
+        var rawStatus = ""
+        while (System.currentTimeMillis() < deadline) {
+            val text = DitingServiceFs.readText(
+                statusPath.path,
+                256,
+                expectedMode = Diting99491.MODE_CHANNEL,
+            )
+            if (!text.isNullOrBlank()) {
+                rawStatus = text.trim()
+                status = DitingRunContract.parseStatus(rawStatus)
+                if (status != null) break
+            }
+            Thread.sleep(DitingRunContract.CLOCK_POLL_MS)
+        }
+        if (status == null) {
+            return DitingCommandResult(false, null, rawStatus, "", "command timed out")
+        }
+        val outputBytes = DitingServiceFs.readBounded(
+            File(runDir, Diting99491.FILE_CMD_OUT).path,
+            Diting99491.MAX_OUTPUT_BYTES,
+            expectedMode = Diting99491.MODE_CHANNEL,
+            allowTruncated = true,
+        )
+        val output = DitingRunContract.truncateOutput(outputBytes?.toString(Charsets.UTF_8).orEmpty())
+        return DitingCommandResult(
+            ok = status.ok,
+            exitCode = status.exitCode,
+            status = rawStatus,
+            output = output,
+            message = if (status.ok) "" else "command exited ${status.exitCode}",
+        )
+    }
+
     override fun destroy() {
+        if (ditingSession != null) {
+            runCatching { stopDitingInternal(quiet = true) }
+        }
         if (!running.get()) kotlin.system.exitProcess(0)
     }
 }

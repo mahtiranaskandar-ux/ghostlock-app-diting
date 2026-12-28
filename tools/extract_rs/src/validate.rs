@@ -28,6 +28,11 @@ impl std::fmt::Display for ValidationError {
 }
 
 const TOP_KEYS: &[&str] = &["schema_version", "release", "devices", "kernel", "ghostlock", "timer"];
+/// Optional top-level engine declaration. Absent or `null` means Diting is
+/// disabled; an object must carry exactly the two boolean variant flags. It
+/// never enters `pipeline_order` or `requires_w1`.
+const OPTIONAL_TOP_KEYS: &[&str] = &["diting"];
+const DITING_KEYS: &[&str] = &["rootserver", "ksu_handoff"];
 const SYSCALLS: &[&str] = &["select_stack", "sigreturn", "multicast_waiter", "tcp_zerocopy"];
 const CARRIERS: &[&str] = &["native", "compat"];
 const SYMBOL_KEYS: &[&str] = &[
@@ -210,7 +215,7 @@ fn numbers(
 fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
     if let Some(entries) = members(document) {
         for (key, _) in entries {
-            if !TOP_KEYS.contains(&key.as_str()) {
+            if !TOP_KEYS.contains(&key.as_str()) && !OPTIONAL_TOP_KEYS.contains(&key.as_str()) {
                 errors.push(ValidationError::new(key.clone(), "unknown top-level key"));
             }
         }
@@ -220,6 +225,7 @@ fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
             }
         }
     }
+    validate_diting(document, errors);
     if !matches!(member(document, "schema_version"), Some(Node::Int(4))) {
         let value = match member(document, "schema_version") {
             Some(Node::Int(value)) => value.to_string(),
@@ -233,6 +239,34 @@ fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
     match member(document, "release") {
         Some(Node::Str(release)) if !release.trim().is_empty() => {}
         _ => errors.push(ValidationError::new("release", "missing or empty")),
+    }
+}
+
+fn validate_diting(document: &Node, errors: &mut Vec<ValidationError>) {
+    let Some(node) = member(document, "diting") else {
+        return;
+    };
+    if matches!(node, Node::Null) {
+        return;
+    }
+    let Some(entries) = members(node) else {
+        errors.push(ValidationError::new("diting", "not an object"));
+        return;
+    };
+    for (key, _) in entries {
+        if !DITING_KEYS.contains(&key.as_str()) {
+            errors.push(ValidationError::new(format!("diting.{key}"), "unknown key"));
+        }
+    }
+    for key in DITING_KEYS {
+        match member(node, key) {
+            Some(Node::Bool(_)) => {}
+            Some(_) => errors.push(ValidationError::new(
+                format!("diting.{key}"),
+                "not a boolean",
+            )),
+            None => errors.push(ValidationError::new(format!("diting.{key}"), "missing")),
+        }
     }
 }
 
@@ -2415,5 +2449,83 @@ mod tests {
         }
         assert!(!timer_kdp_supported(&no_pipe));
         assert!(!timer_fake_supported(&no_pipe));
+    }
+    #[test]
+    fn optional_diting_block_is_validated_without_entering_the_ladder() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        let baseline = verify_document(&document, true, Some("qcom"), &["diting".to_string()]);
+        assert!(baseline.errors.is_empty(), "{:?}", baseline.errors);
+        let Node::Obj(entries) = &mut document else { unreachable!() };
+        entries.push((
+            "diting".to_string(),
+            Node::Obj(vec![
+                ("rootserver".to_string(), Node::Bool(true)),
+                ("ksu_handoff".to_string(), Node::Bool(true)),
+            ]),
+        ));
+        let report = verify_document(&document, true, Some("qcom"), &["diting".to_string()]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.pipeline_order, baseline.pipeline_order);
+        assert!(!report.pipeline_order.iter().any(|step| step == "diting"));
+        assert_eq!(report.requires_w1, baseline.requires_w1);
+
+        // null is the documented disabled spelling and leaves the old shape.
+        let mut disabled = document.clone();
+        if let Node::Obj(entries) = &mut disabled {
+            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "diting") {
+                *value = Node::Null;
+            }
+        }
+        assert!(errors_for(&disabled, true, "qcom", Some("diting")).is_empty());
+
+        // Missing key, unknown key, and non-boolean values are refused.
+        let mut missing = document.clone();
+        if let Node::Obj(entries) = &mut missing {
+            if let Some((_, Node::Obj(diting))) =
+                entries.iter_mut().find(|(key, _)| key == "diting")
+            {
+                diting.retain(|(key, _)| key != "ksu_handoff");
+            }
+        }
+        assert!(errors_for(&missing, true, "qcom", Some("diting"))
+            .iter()
+            .any(|error| error.path == "diting.ksu_handoff"));
+
+        let mut unknown = document.clone();
+        if let Node::Obj(entries) = &mut unknown {
+            if let Some((_, Node::Obj(diting))) =
+                entries.iter_mut().find(|(key, _)| key == "diting")
+            {
+                diting.push(("garnet".to_string(), Node::Bool(true)));
+            }
+        }
+        assert!(errors_for(&unknown, true, "qcom", Some("diting"))
+            .iter()
+            .any(|error| error.path == "diting.garnet"));
+
+        let mut bad_bool = document.clone();
+        if let Node::Obj(entries) = &mut bad_bool {
+            if let Some((_, Node::Obj(diting))) =
+                entries.iter_mut().find(|(key, _)| key == "diting")
+            {
+                if let Some((_, value)) = diting.iter_mut().find(|(key, _)| key == "rootserver") {
+                    *value = Node::Str("true".into());
+                }
+            }
+        }
+        assert!(errors_for(&bad_bool, true, "qcom", Some("diting"))
+            .iter()
+            .any(|error| error.path == "diting.rootserver"));
+
+        let mut not_object = document.clone();
+        if let Node::Obj(entries) = &mut not_object {
+            if let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == "diting") {
+                *value = Node::Bool(true);
+            }
+        }
+        assert!(errors_for(&not_object, true, "qcom", Some("diting"))
+            .iter()
+            .any(|error| error.path == "diting" && error.message == "not an object"));
     }
 }

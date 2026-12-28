@@ -57,6 +57,13 @@ DEFAULT_ASSETS = os.path.join(APP, "app", "src", "main", "assets", "kernel_profi
 MODULE_GATES = os.path.join(APP, "tools", "module-layout-gates")
 
 SKIP_CORPUS = {"btf-only", "codegen", "excluded"}
+# The one bounded release that carries the optional Diting engine declaration.
+# The store has no Diting facts; the block is injected on every render of this
+# release only, so fact comparison and --refresh-all preserve it without
+# leaking it to any other bundled profile.
+DITING_RELEASE = "5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348"
+DITING_BLOCK = {"rootserver": True, "ksu_handoff": True}
+DITING_KEYS = {"rootserver", "ksu_handoff"}
 # The AArch32 compat select carrier's route block and geometry are the
 # extractor's own now (analysis::apply_compat_select + report::
 # conf_compat_route_geometry): a 5.10 pre-136 image whose 64-bit select is
@@ -475,6 +482,8 @@ def compose_document(entry):
     kernel = document.get("kernel")
     if isinstance(kernel, dict) and entry.get("stride"):
         kernel.setdefault("heap", {})["stride"] = int(entry["stride"])
+    if entry.get("release") == DITING_RELEASE:
+        document["diting"] = dict(DITING_BLOCK)
     return document
 
 
@@ -633,6 +642,40 @@ def validate(entry, extractor):
     return entry
 
 
+def diting_block_problems(assets):
+    """Bundled asset policy for the optional `diting` block.
+
+    Only the bounded release may carry it, and it must carry exactly the two
+    boolean flags; no other profile may silently acquire the block. The target
+    profile stays device-less (no `diting`/`garnet` device keys invented).
+    """
+    problems = []
+    for path in sorted(glob.glob(os.path.join(assets, "*.conf"))):
+        release = os.path.basename(path)[:-5]
+        if release.endswith("-template"):
+            continue
+        document = _asset_document(path)
+        if document is None:
+            continue
+        devices = document.get("devices")
+        if release == DITING_RELEASE:
+            if devices is not None:
+                problems.append(f"{release}: Diting release profile must keep devices = null")
+            block = document.get("diting")
+            if not isinstance(block, dict) or set(block) != DITING_KEYS or any(
+                not isinstance(value, bool) for value in block.values()
+            ):
+                problems.append(
+                    f"{release}: missing or malformed diting block "
+                    "(exactly rootserver/ksu_handoff booleans)"
+                )
+            elif block != DITING_BLOCK:
+                problems.append(f"{release}: diting block must enable both variants")
+        elif "diting" in document and document.get("diting") is not None:
+            problems.append(f"{release}: diting block is only allowed on {DITING_RELEASE}")
+    return problems
+
+
 def index_releases(assets):
     text = open(os.path.join(assets, "index.conf"), encoding="utf-8").read()
     return set(re.findall(r'release\s*=\s*"([^"]+)"', text))
@@ -716,6 +759,11 @@ def asset_text(entry):
         f"# store: {entry['release']}; routes: {route_label}; "
         f"devices: {', '.join(entry['devices'])}\n"
     )
+    if entry["release"] == DITING_RELEASE:
+        header += (
+            "# diting: CVE-2026-99491 engine declaration (rootserver + KernelSU "
+            "handoff; exact release only)\n"
+        )
     acceptance = entry.get("acceptance")
     if acceptance:
         header += (
@@ -1083,6 +1131,9 @@ def main():
         conf_problems = profile_conf_problems(extractor, args.store)
         for problem in conf_problems:
             print(f"PROFILE {problem}")
+        diting_problems = diting_block_problems(args.assets)
+        for problem in diting_problems:
+            print(f"DITING {problem}")
         index_pairs = index_entries(args.assets)
         coverage_problems = index_coverage_problems(
             extractor, args.assets, index_pairs, bundled_releases, only=args.only
@@ -1111,7 +1162,7 @@ def main():
         )
         return 1 if (
             missing or mismatched_entries or module_problems or conf_problems
-            or coverage_problems
+            or coverage_problems or diting_problems
         ) else 0
 
     if not missing:

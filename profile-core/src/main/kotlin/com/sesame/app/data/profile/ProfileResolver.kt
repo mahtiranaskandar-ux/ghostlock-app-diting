@@ -28,6 +28,38 @@ object ProfileResolver {
     const val TimerKey = "timer"
     const val GhostlockKey = "ghostlock"
     const val KernelKey = "kernel"
+    const val DitingKey = "diting"
+    const val DitingRootserverKey = "rootserver"
+    const val DitingKsuHandoffKey = "ksu_handoff"
+
+    /**
+     * The optional top-level Diting declaration. Absent or `null` means the
+     * engine is disabled; an object carries exactly the two boolean variant
+     * flags. It never enters [pipelineOrder] or [requiresW1].
+     */
+    data class DitingBlock(
+        val rootserver: Boolean,
+        val ksuHandoff: Boolean,
+    ) {
+        val anyEnabled: Boolean get() = rootserver || ksuHandoff
+
+        companion object {
+            private val Keys = setOf(DitingRootserverKey, DitingKsuHandoffKey)
+
+            /** Fail-closed parse: only an exact two-boolean object is a block. */
+            fun parse(value: Any?): DitingBlock? {
+                val map = value as? Map<*, *> ?: return null
+                if (map.keys != Keys) return null
+                val rootserver = map[DitingRootserverKey] as? Boolean ?: return null
+                val ksuHandoff = map[DitingKsuHandoffKey] as? Boolean ?: return null
+                return DitingBlock(rootserver, ksuHandoff)
+            }
+        }
+    }
+
+    /** The document's optional Diting block, or null when absent/null/malformed. */
+    fun ditingBlock(document: Map<*, *>): DitingBlock? =
+        DitingBlock.parse(document[DitingKey])
 
     /** True when [document] is the cleaned shape rather than the old layout. */
     fun isCleanedShape(document: Map<String, Any?>): Boolean =

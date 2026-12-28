@@ -18,6 +18,13 @@ import com.sesame.app.BuildInfo
 import com.sesame.app.domain.model.AppListPermissionState
 import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.DebugSettings
+import com.sesame.app.domain.model.DitingCommandResult
+import com.sesame.app.domain.model.DitingKsuPlan
+import com.sesame.app.domain.model.DitingPreflightFailure
+import com.sesame.app.domain.model.DitingPreflightResult
+import com.sesame.app.domain.model.DitingRunResult
+import com.sesame.app.domain.model.DitingStopResult
+import com.sesame.app.domain.model.DitingVariant
 import com.sesame.app.domain.model.HandoffKind
 import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.HandoffTarget
@@ -1229,6 +1236,203 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         }
         code
     }
+
+    /* ---- Diting/Garnet CVE-2026-99491 (exact release only) ---- */
+
+    private fun readBoundedAsset(path: String, maxBytes: Int): ByteArray? = runCatching {
+        appContext.assets.open(path).use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) return@use null
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+    }.getOrNull()
+
+    private fun bundledSymsSha256(): String? =
+        readBoundedAsset(Diting99491.SYMS_ASSET, Diting99491.MAX_SYMS_BYTES)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { Diting99491.sha256(it) }
+
+    override suspend fun preflightDiting(variant: DitingVariant): DitingPreflightResult =
+        withContext(Dispatchers.IO) {
+            val release = deviceRelease()
+            val config = runCatching { profileController.load(release) }.getOrNull()
+            val symsSha = if (variant == DitingVariant.KSU_HANDOFF) {
+                bundledSymsSha256()
+            } else {
+                null
+            }
+            val shizukuReady = runCatching { shizukuRunner.status() }.getOrNull() ==
+                ShizukuStatus.READY
+            val facts = if (shizukuReady) {
+                runCatching { shizukuRunner.diting().readFacts() }.getOrNull()
+                    ?.let { DitingShellFacts.decode(it) }
+            } else {
+                null
+            }
+            if (variant != DitingVariant.KSU_HANDOFF) {
+                return@withContext DitingPreflight.evaluate(
+                    release, config, variant, facts, symsSha,
+                )
+            }
+            val prelim = DitingPreflight.evaluate(
+                release, config, variant, facts, symsSha,
+            )
+            /* Everything before the payload check must pass before scanning;
+             * a malformed/missing profile or a bad shell fact must not be
+             * masked as a manager failure. */
+            if (prelim !is DitingPreflightResult.Blocked ||
+                prelim.failure != DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE
+            ) {
+                return@withContext prelim
+            }
+            val scan = try {
+                ManagerScanner.scan(appContext)
+            } catch (error: Throwable) {
+                Log.w(LogTag, "diting: KSU detector failed", error)
+                return@withContext DitingPreflightResult.Blocked(
+                    DitingPreflightFailure.KSU_MANAGER_UNAVAILABLE,
+                    listOf("manager scan failed: ${error.javaClass.simpleName}"),
+                )
+            }
+            val currentKmi = ManagerScanner.currentKmi(release)
+            Log.i(
+                LogTag,
+                "diting handoff: kmi=${currentKmi.value} source=${currentKmi.source}",
+            )
+            when (
+                val handoff = DitingHandoff.resolve(
+                    scan,
+                    currentKmi,
+                    release,
+                    selectedManagerPackage(),
+                )
+            ) {
+                is DitingHandoff.Result.Ready -> DitingPreflight.evaluate(
+                    release, config, variant, facts, symsSha,
+                    ksuPlan = handoff.plan,
+                )
+                is DitingHandoff.Result.Blocked -> DitingPreflight.evaluate(
+                    release, config, variant, facts, symsSha,
+                    ksuFailure = handoff.failure,
+                    ksuReasons = handoff.reasons,
+                )
+            }
+        }
+
+    override suspend fun runDiting(
+        variant: DitingVariant,
+        bootId: String,
+        ksuPlan: DitingKsuPlan?,
+        onLog: (String) -> Unit,
+    ): DitingRunResult = withContext(Dispatchers.IO) {
+        val current = currentBootId()
+        if (bootId.isBlank() || current == "unknown" || current != bootId) {
+            return@withContext DitingRunResult(
+                code = DitingRunContract.NOT_STARTED,
+                message = "boot_id changed before the Diting launch; rerun pre-flight",
+            )
+        }
+        if (!ditingRunAllowed()) {
+            return@withContext DitingRunResult(
+                code = DitingRunContract.REFUSED,
+                message = "a Diting attempt already ran on this boot; reboot before retrying",
+            )
+        }
+        if (variant == DitingVariant.KSU_HANDOFF && ksuPlan == null) {
+            return@withContext DitingRunResult(
+                code = DitingRunContract.NOT_STARTED,
+                message = "missing installed-manager KSU payload plan",
+            )
+        }
+        /* Armed at launch, not at the verdict: a crash or binder loss after
+         * the binary started still leaves this boot dirty. Only the service's
+         * NOT_STARTED (refused before process launch) clears it below. */
+        runCatching {
+            preferences.edit { putString(DitingRunContract.PrefDitingAttemptBoot, bootId) }
+        }
+        var result: DitingRunResult? = null
+        val entry = if (variant == DitingVariant.KSU_HANDOFF) "diting-ksu" else "diting"
+        withDebugAttackLog(entry, onLog) { archivedLog, _, _, writeSidecar ->
+            val release = deviceRelease()
+            archivedLog(
+                "<k> Diting/Garnet route=${variant.route} release=$release boot_id=$bootId",
+            )
+            if (ksuPlan != null) {
+                archivedLog(
+                    "<k> KSU plan: package=${ksuPlan.packageName} kmi=${ksuPlan.kmi} " +
+                        "ko_sha256=${ksuPlan.koSha256}",
+                )
+            }
+            runCatching { profileController.renderResolvedForDebug(release) }.getOrNull()
+                ?.let { writeSidecar("profile.conf", it.toByteArray(StandardCharsets.UTF_8)) }
+            writeSidecar(
+                "profile.meta",
+                buildString {
+                    appendLine("source=profile.conf")
+                    appendLine("release=$release")
+                    appendLine("engine=diting")
+                    appendLine("variant=${variant.route}")
+                    appendLine("selected_route=${variant.route}")
+                    appendLine("boot_id=$bootId")
+                    if (ksuPlan != null) {
+                        appendLine("ksu_package=${ksuPlan.packageName}")
+                        appendLine("ksu_kmi=${ksuPlan.kmi}")
+                        appendLine("ksu_libksud_spec=${ksuPlan.libksudSpec}")
+                        appendLine("ksu_libksud_sha256=${ksuPlan.libksudSha256}")
+                        appendLine("ksu_ko_spec=${ksuPlan.koSpec}")
+                        appendLine("ksu_ko_sha256=${ksuPlan.koSha256}")
+                    }
+                }.toByteArray(StandardCharsets.UTF_8),
+            )
+            val started = shizukuRunner.diting().start(variant, bootId, ksuPlan, archivedLog)
+            val done = started.result
+            result = done
+            archivedLog(
+                "<k> Diting result: code=${done.code} proof=${done.proofOk} " +
+                    "launched=${started.launched} run_dir=${done.runDir.orEmpty()} " +
+                    "message=${done.message}",
+            )
+            writeSidecar(
+                "diting-result.txt",
+                buildString {
+                    appendLine("variant=${variant.route}")
+                    appendLine("code=${done.code}")
+                    appendLine("proof=${done.proofOk}")
+                    appendLine("boot_mismatch=${done.bootMismatch}")
+                    appendLine("run_dir=${done.runDir.orEmpty()}")
+                    appendLine("message=${done.message}")
+                }.toByteArray(StandardCharsets.UTF_8),
+            )
+            done.code
+        }
+        val final = result ?: DitingRunResult(
+            code = 1,
+            message = "Diting run ended without a result",
+        )
+        if (final.code == DitingRunContract.NOT_STARTED) {
+            runCatching { preferences.edit { remove(DitingRunContract.PrefDitingAttemptBoot) } }
+        }
+        final
+    }
+
+    override suspend fun ditingCommand(command: String): DitingCommandResult =
+        shizukuRunner.diting().command(command)
+
+    override suspend fun stopDiting(): DitingStopResult =
+        shizukuRunner.diting().stop()
+
+    override fun ditingRunAllowed(): Boolean = DitingRunContract.allowsRun(
+        preferences.getString(DitingRunContract.PrefDitingAttemptBoot, null),
+        currentBootId(),
+    )
 
     override suspend fun probeDirtyfrag(): String = withContext(Dispatchers.IO) {
         val release = System.getProperty("os.version", "").orEmpty()
