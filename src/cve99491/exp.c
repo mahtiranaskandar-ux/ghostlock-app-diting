@@ -2028,7 +2028,7 @@ static void ksu_child_stage(void) {
     if (!syms[0])
         return;
     setvbuf(stdout, NULL, _IONBF, 0);
-    printf("KSU mode=%s slide=%#llx\n", mode, slide);
+    printf("KSU mode=%s slide=%#llx\n", ksm, slide);
     (void)fsync(1);
     rc = ksu_boot_inline(slide, syms);
     printf("KSU_DONE rc=%d\n", rc);

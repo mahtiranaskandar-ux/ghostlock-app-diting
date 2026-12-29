@@ -40,6 +40,10 @@
 extern int ko_patch_cli(int argc, char **argv);
 
 #define KSU_KSud         "/data/adb/ksud"
+/* The run directory is created by the shell UserService (uid 2000).  The
+ * post-credential-patch child has uid 0, so validate the fixed shell owner
+ * instead of getuid(); both parent and child refer to the same directory. */
+#define KSU_SHELL_UID    2000u
 #define CVE99491_RUN_PREFIX "/data/local/tmp/ghostlock-cve99491-"
 static char g_ksu_run_dir[192];
 static char g_ksu_patched_ko[512];
@@ -65,7 +69,7 @@ static int ksu_run_init(void)
             return -1;
     }
     if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
-        st.st_uid != getuid() || (st.st_mode & 0777) != 0711)
+        st.st_uid != KSU_SHELL_UID || (st.st_mode & 0777) != 0711)
         return -1;
     memcpy(g_ksu_run_dir, dir, len + 1);
     if (snprintf(g_ksu_patched_ko, sizeof(g_ksu_patched_ko), "%s/%s", dir,

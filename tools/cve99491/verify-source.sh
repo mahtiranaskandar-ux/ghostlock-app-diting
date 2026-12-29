@@ -17,8 +17,8 @@ check_sha() {
     [ "$got" = "$want" ] || die "$file sha256 $got != $want"
 }
 
-check_sha 11ff2bb1af4642ee55189bd77c61ca7d552202cc2e1a629c85a6e5b409e9b73f src/cve99491/exp.c
-check_sha a06ceab8a73aacad1931f2433f946f7e5d82e369e3998c47058ec4da99546084 src/cve99491/ksu_boot.c
+check_sha c5c75066af7ad881b8a55efd0f55ddf94223e5b4847f3772bdba16a8f651feb8 src/cve99491/exp.c
+check_sha d8de7ea8ae140f2feb75eb0dcc779b389d1cdce410b990824878e92dbcfbd6c1 src/cve99491/ksu_boot.c
 check_sha 830aab749c702410801d48407ee07e5353b1f666074b070df873c10c10f7b196 src/cve99491/ksu_boot.h
 check_sha f327633d9fd1c20cc39c0cabd594948c925aac27aed93bf14ac5bec1595301e9 src/cve99491/ko_patch.c
 check_sha bade9438ec4a78c377df6193355f65dfb02a1210cb965cb3d1153efcdca9ef80 app/src/main/assets/cve99491/ko-syms-5.10.246-garnet-diting.txt
