@@ -82,9 +82,9 @@ data class Cve99491ShellFacts(
 
 /**
  * Pure Garnet/Diting preflight. Release and profile gating come first; the shell
- * facts only matter for the exact release. KSU adds the not-loaded check,
- * symbol asset validation and an actually extracted manager payload plan.
- * Native/timer preflight is untouched.
+ * facts only matter for the exact release. KSU adds the not-loaded check and
+ * a validated discovered-manager ksud payload plan. Native/timer preflight is
+ * untouched.
  */
 object Cve99491Preflight {
     const val MIN_UPTIME_SECONDS = 60L
@@ -96,7 +96,6 @@ object Cve99491Preflight {
         config: ProfileConfig?,
         variant: Cve99491Variant,
         facts: Cve99491ShellFacts?,
-        symsAssetAvailable: Boolean = false,
         ksuPlan: Cve99491KsuPlan? = null,
         ksuFailure: Cve99491PreflightFailure? = null,
         ksuReasons: List<String> = emptyList(),
@@ -171,12 +170,6 @@ object Cve99491Preflight {
             )
         }
         if (variant == Cve99491Variant.KSU_HANDOFF) {
-            if (!symsAssetAvailable) {
-                return Cve99491PreflightResult.Blocked(
-                    Cve99491PreflightFailure.SYMS_ASSET_INVALID,
-                    listOf("bundled symbol asset is missing or unreadable"),
-                )
-            }
             if (facts.ksuLoaded != false) {
                 val detail = when (facts.ksuLoaded) {
                     true -> "kernelsu module is already loaded"
@@ -234,8 +227,6 @@ object Cve99491Preflight {
         Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE ->
             "no viable installed KernelSU manager for the current KMI"
         Cve99491PreflightFailure.KSU_PAYLOAD_MISSING ->
-            "installed manager payload lacks a readable ksud with the matching embedded kernelsu.ko module"
-        Cve99491PreflightFailure.SYMS_ASSET_INVALID ->
-            "bundled CVE-2026-99491 symbol asset is missing or unreadable"
+            "installed manager payload lacks a readable arm64 ksud for the current KMI"
     }
 }

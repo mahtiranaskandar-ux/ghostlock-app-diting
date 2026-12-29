@@ -332,7 +332,6 @@ enum class Cve99491PreflightFailure {
     KSU_ALREADY_LOADED,
     KSU_MANAGER_UNAVAILABLE,
     KSU_PAYLOAD_MISSING,
-    SYMS_ASSET_INVALID,
 }
 
 /** Dynamic KSU payload selected by Garnet/Diting pre-flight from the installed manager. */

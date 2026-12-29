@@ -1729,7 +1729,6 @@ class GhostlockViewModel(
         Cve99491PreflightFailure.KSU_MANAGER_UNAVAILABLE ->
             R.string.cve99491_failure_ksu_manager_unavailable
         Cve99491PreflightFailure.KSU_PAYLOAD_MISSING -> R.string.cve99491_failure_ksu_payload_missing
-        Cve99491PreflightFailure.SYMS_ASSET_INVALID -> R.string.cve99491_failure_syms_asset_invalid
     }
 
     private fun showCve99491PreflightBlocked(blocked: Cve99491PreflightResult.Blocked) {

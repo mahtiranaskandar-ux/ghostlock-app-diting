@@ -13,10 +13,10 @@ import com.sesame.app.domain.model.Cve99491PreflightFailure
  * two non-negotiable checks on top:
  *
  *  - a candidate must carry the current KMI in its own discovered list — the
- *    release mirror is never accepted as proof of a module asset;
- *  - the discovered payload must be readable and a 64-bit arm64 ELF, and its
- *    embedded RustEmbed/include-flate table must yield a valid
- *    `<kmi>_kernelsu.ko` module (bounds/ELF checks only, no hashes).
+ *    release mirror is never accepted as proof of a manager payload;
+ *  - the discovered payload must be readable and a 64-bit arm64 ELF `ksud`
+ *    (bounds/ELF checks only, no hashes). The payload itself is staged
+ *    verbatim and extracts/loads its embedded module via `late-load`.
  *
  * Nothing is bundled in the app and nothing is staged until the service call.
  */
@@ -103,16 +103,6 @@ object Cve99491Handoff {
                 missing += "${candidate.packageName}: discovered payload is not a 64-bit arm64 ELF"
                 continue
             }
-            val module = Cve99491ModuleExtractor.extractModule(
-                payload,
-                exactKmi,
-                Cve99491.MAX_KO_BYTES,
-            )
-            if (module == null) {
-                missing += "${candidate.packageName}: payload has no valid embedded " +
-                    "${exactKmi}_kernelsu.ko module"
-                continue
-            }
             val plan = Cve99491KsuPlan(
                 packageName = candidate.packageName,
                 label = candidate.label,
@@ -124,7 +114,7 @@ object Cve99491Handoff {
         return Result.Blocked(
             Cve99491PreflightFailure.KSU_PAYLOAD_MISSING,
             missing.ifEmpty {
-                listOf("no feasible manager payload carries the ${kmi.orEmpty()} embedded module")
+                listOf("no feasible manager payload is a readable arm64 ksud for ${kmi.orEmpty()}")
             },
         )
     }

@@ -2,22 +2,19 @@
 #define KSU_BOOT_H
 
 /*
- * KernelSU bootstrap for the 5.15 endgame.
+ * KernelSU handoff for the Garnet/Diting endgame.
  *
- * The caller runs with fsuid 0 and the patched capability set while the
- * parent's AVC grant holds the shell domain's setenforce decision open,
- * so Enforcing is 0 for the finit_module call and restored right after.
- * The module is already patched by the parent (the loader's fsuid 0
- * cannot create files in the private run directory); the load then skips the
- * ksu_file label, which does not exist before KernelSU is live.
+ * The service stages the discovered manager payload as an executable inside
+ * the private 0711 run directory and the caller runs in the permissive window
+ * opened by the AVC grant.  The child probes the staged ksud late-load
+ * interface and runs `ksud late-load --kmi <kmi> --allow-shell`, letting ksud
+ * extract and load its own embedded kernelsu.ko and install `/data/adb`.
+ * When the CLI supports `--package-name`, the manager restart is redirected
+ * away from the caller and the old manager process is stopped separately.
  *
- * Returns 0 when the module is live and the ksud userspace was installed.
+ * Returns 0 when the module and ksud userspace are live and Enforcing was
+ * restored; Enforcing is restored on every exit path.
  */
-int ksu_boot_inline(unsigned long long slide, const char *syms_path);
-
-/* Patch the KernelSU module for this boot into the private run directory without
- * loading it.  The caller must still have a writable fsuid on that
- * directory; the loader later reuses the file. */
-int ksu_preprepare_module(unsigned long long slide, const char *syms_path);
+int ksu_boot_inline(unsigned long long slide);
 
 #endif

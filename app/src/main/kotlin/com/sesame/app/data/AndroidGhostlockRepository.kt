@@ -1239,35 +1239,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     /* ---- Garnet/Diting CVE-2026-99491 (exact release only) ---- */
 
-    private fun readBoundedAsset(path: String, maxBytes: Int): ByteArray? = runCatching {
-        appContext.assets.open(path).use { input ->
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(8 * 1024)
-            var total = 0
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > maxBytes) return@use null
-                out.write(buf, 0, n)
-            }
-            out.toByteArray()
-        }
-    }.getOrNull()
-
-    private fun bundledSymsAvailable(): Boolean =
-        readBoundedAsset(Cve99491.SYMS_ASSET, Cve99491.MAX_SYMS_BYTES)
-            ?.isNotEmpty() == true
-
     override suspend fun preflightCve99491(variant: Cve99491Variant): Cve99491PreflightResult =
         withContext(Dispatchers.IO) {
             val release = deviceRelease()
             val config = runCatching { profileController.load(release) }.getOrNull()
-            val symsAvailable = if (variant == Cve99491Variant.KSU_HANDOFF) {
-                bundledSymsAvailable()
-            } else {
-                false
-            }
             val shizukuReady = runCatching { shizukuRunner.status() }.getOrNull() ==
                 ShizukuStatus.READY
             val facts = if (shizukuReady) {
@@ -1278,11 +1253,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             }
             if (variant != Cve99491Variant.KSU_HANDOFF) {
                 return@withContext Cve99491Preflight.evaluate(
-                    release, config, variant, facts, symsAvailable,
+                    release, config, variant, facts,
                 )
             }
             val prelim = Cve99491Preflight.evaluate(
-                release, config, variant, facts, symsAvailable,
+                release, config, variant, facts,
             )
             /* Everything before the payload check must pass before scanning;
              * a malformed/missing profile or a bad shell fact must not be
@@ -1315,11 +1290,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 )
             ) {
                 is Cve99491Handoff.Result.Ready -> Cve99491Preflight.evaluate(
-                    release, config, variant, facts, symsAvailable,
+                    release, config, variant, facts,
                     ksuPlan = handoff.plan,
                 )
                 is Cve99491Handoff.Result.Blocked -> Cve99491Preflight.evaluate(
-                    release, config, variant, facts, symsAvailable,
+                    release, config, variant, facts,
                     ksuFailure = handoff.failure,
                     ksuReasons = handoff.reasons,
                 )

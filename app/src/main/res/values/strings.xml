@@ -103,8 +103,7 @@
     <string name="cve99491_failure_uhid_missing">/dev/uhid is unavailable on this device.</string>
     <string name="cve99491_failure_ksu_already_loaded">KernelSU is already loaded, or its state cannot be verified.</string>
     <string name="cve99491_failure_ksu_manager_unavailable">No installed KernelSU manager is viable for this KMI.</string>
-    <string name="cve99491_failure_ksu_payload_missing">The installed manager payload does not provide a readable ksud with the matching embedded kernelsu.ko module.</string>
-    <string name="cve99491_failure_syms_asset_invalid">The bundled Garnet/Diting symbol asset is missing or unreadable.</string>
+    <string name="cve99491_failure_ksu_payload_missing">The installed manager payload does not provide a readable arm64 ksud for this KMI.</string>
     <string name="cve99491_shizuku_missing_message">The Garnet/Diting route needs Shizuku; install and start it.</string>
     <string name="cve99491_shizuku_not_running_message">Shizuku is installed but not running. Start it from the Shizuku app, then run again.</string>
     <string name="cve99491_shizuku_permission_message">Open the Shizuku app and allow this app, then run again.</string>

@@ -149,10 +149,13 @@ TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 # --- Garnet (CVE-2026-99491) temporary-root / KSU handoff tools -----------
 # Two standalone aarch64 PIE executables delivered through Shizuku like the
 # timer tool. API 24 matches the Garnet tool's fixed NDK boundary; both are
-# compiled from the vendored generated source set in src/cve99491/.
+# compiled from the vendored generated source set in src/cve99491/.  The
+# vendored ko_patch.c remains pinned for provenance only: the KSU handoff now
+# stages the discovered manager ksud and lets its late-load extract/load the
+# embedded module, so ko_patch is no longer linked into either binary.
 CVE99491_API ?= 24
 CVE99491_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(CVE99491_API)-clang
-CVE99491_SRC := cve99491/exp.c cve99491/ko_patch.c cve99491/ksu_boot.c
+CVE99491_SRC := cve99491/exp.c cve99491/ksu_boot.c
 CVE99491_HDR := cve99491/ksu_boot.h
 CVE99491_FLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -fPIE -fstack-protector-strong
 CVE99491_LDFLAGS := -pie

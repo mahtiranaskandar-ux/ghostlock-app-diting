@@ -103,8 +103,7 @@
     <string name="cve99491_failure_uhid_missing">此设备上没有可用的 /dev/uhid。</string>
     <string name="cve99491_failure_ksu_already_loaded">KernelSU 已加载，或无法确认其加载状态。</string>
     <string name="cve99491_failure_ksu_manager_unavailable">没有适用于当前 KMI 的已安装 KernelSU 管理器。</string>
-    <string name="cve99491_failure_ksu_payload_missing">已安装的管理器载荷未提供可读的 ksud 及其匹配的内嵌 kernelsu.ko 模块。</string>
-    <string name="cve99491_failure_syms_asset_invalid">内置的 Garnet/Diting 符号资源缺失或无法读取。</string>
+    <string name="cve99491_failure_ksu_payload_missing">已安装的管理器载荷未提供与当前 KMI 匹配的可读 arm64 ksud。</string>
     <string name="cve99491_shizuku_missing_message">Garnet/Diting 路线需要 Shizuku，请安装并启动。</string>
     <string name="cve99491_shizuku_not_running_message">Shizuku 已安装但未运行。请在 Shizuku 应用中启动后重试。</string>
     <string name="cve99491_shizuku_permission_message">请在 Shizuku 应用中允许本应用后重试。</string>

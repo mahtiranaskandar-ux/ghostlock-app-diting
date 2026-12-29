@@ -8,8 +8,10 @@ import com.sesame.app.domain.model.ProfileConfig
  *
  * The engine addresses are compiled into the Garnet/Diting binaries; this object only
  * holds the exact release gate, the two route names, the fixed argv contract
- * and the one bundled release asset (the kernel symbol table). No device name
- * (including `diting` or `garnet`) participates in any decision.
+ * and the runtime path/mode boundaries. The release symbol table and module
+ * patcher are superseded by the staged-manager `ksud late-load` handoff and
+ * are not part of the active runtime inputs. No device name (including
+ * `diting` or `garnet`) participates in any decision.
  */
 object Cve99491 {
     const val RELEASE = "5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348"
@@ -17,18 +19,12 @@ object Cve99491 {
     const val ROUTE_ROOTSERVER = "cve99491"
     const val ROUTE_KSU_HANDOFF = "cve99491_ksu"
 
-    const val ASSET_DIR = "cve99491"
-    const val SYMS_ASSET = "cve99491/ko-syms-5.10.246-garnet-diting.txt"
-    const val SYMS_FILE_NAME = "ko-syms-5.10.246-garnet-diting.txt"
-
     const val RUN_PREFIX = "/data/local/tmp/ghostlock-cve99491-"
     const val MAX_RUN_DIR_NAME = 96
     const val MAX_COMMAND_BYTES = 511
     const val MAX_OUTPUT_BYTES = 64 * 1024
     const val MAX_PROOF_BYTES = 2048
-    const val MAX_SYMS_BYTES = 256 * 1024
     const val MAX_LIBKSUD_BYTES = 32L * 1024 * 1024
-    const val MAX_KO_BYTES = 8L * 1024 * 1024
 
     const val RUN_MARKER = ".cve99491-run"
     const val BIN_ROOTSERVER = "libcve99491.so"
@@ -47,14 +43,10 @@ object Cve99491 {
     const val FILE_GO_FLAG = "go.flag"
     const val FILE_PARENT_LOG = "parent.log"
     const val FILE_LIBKSUD = "libksud.so"
-    const val FILE_KO = "kernelsu.ko"
-    const val FILE_PATCHED_KO = "ksu-patched.ko"
-    const val FILE_SYMS = SYMS_FILE_NAME
 
     /** Mode values (octal spelling kept next to the decimal Android API uses). */
     const val MODE_DIR = 0x1c9       // 0711
     const val MODE_CHANNEL = 0x1b6   // 0666
-    const val MODE_INPUT = 0x1a4     // 0644
     const val MODE_BINARY = 0x1ed    // 0755
     const val MODE_LOG = 0x180       // 0600
 
@@ -63,7 +55,6 @@ object Cve99491 {
 
     val channelFiles = listOf(FILE_CMD, FILE_CMD_OUT, FILE_CMD_STATUS)
     val proofFiles = listOf(FILE_CHILD_OUT, FILE_EXEC_OUT, FILE_SH_OUT, FILE_KSU_OUT)
-    val ksuInputFiles = listOf(FILE_SYMS, FILE_LIBKSUD, FILE_KO)
 
     private val SUFFIX = Regex("[A-Za-z0-9_-]+")
     private val SAFE_NAME = Regex("[A-Za-z0-9._-]+")
@@ -118,19 +109,14 @@ object Cve99491 {
 
     /** The argv the service executes directly. No shell is ever involved. */
     fun fixedArgv(variant: Cve99491Variant, runDir: String): List<String> {
-        val base = mutableListOf(
+        return listOf(
             "--spread", "16384", "1200",
             "--cpu", "0-7",
             "--patch-delay", "30",
             "--avc-mode", "newest",
             "--avc-rounds", "4",
             "--avc-tries", "0",
-            "--ksud-mode", "finit_module",
         )
-        if (variant == Cve99491Variant.KSU_HANDOFF) {
-            base += listOf("--syms", "$runDir/$FILE_SYMS")
-        }
-        return base
     }
 
     /** Re-checks the fixed argv before it reaches ProcessBuilder. */
@@ -139,13 +125,15 @@ object Cve99491 {
         return argv == fixedArgv(variant, runDir)
     }
 
-    /** The exact staged KSU inputs the service will create under the run dir. */
+    /**
+     * The exact staged KSU inputs the service creates under the run dir. The
+     * manager `ksud` payload is staged executable (0755) because the handoff
+     * probes and runs it directly from this private directory.
+     */
     fun ksuEnv(runDir: String, packageName: String): Map<String, String> = mapOf(
         "CVE99491_RUN_DIR" to runDir,
         "CVE99491_PACKAGE" to packageName,
-        "CVE99491_SYMS" to "$runDir/$FILE_SYMS",
         "CVE99491_LIBKSUD" to "$runDir/$FILE_LIBKSUD",
-        "CVE99491_KO" to "$runDir/$FILE_KO",
     )
 
     fun rootEnv(runDir: String): Map<String, String> = mapOf("CVE99491_RUN_DIR" to runDir)
